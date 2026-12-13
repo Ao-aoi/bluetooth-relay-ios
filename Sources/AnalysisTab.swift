@@ -55,12 +55,29 @@ struct AnalysisTab: View {
         }
     }
 
-    private func header(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title).font(.subheadline)
+    private func header(_ title: String, _ value: String, _ color: Color) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).font(.subheadline).foregroundColor(.secondary)
             Spacer()
-            Text(value).font(.subheadline.monospacedDigit())
+            Text(value).font(.title3.monospacedDigit().bold()).foregroundColor(color)
         }
+    }
+
+    private func value(_ title: String, _ v: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundColor(.secondary)
+            Text(v).font(.title3.monospacedDigit())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 項目ごとの囲み。背景色と角丸で区切り、内側に余白をとる。
+    private func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 8) { content() }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemBackground))
+            .cornerRadius(12)
     }
 
     /// 折れ線グラフ。設定に応じて Canvas 版か Swift Charts 版で描く。
@@ -69,10 +86,10 @@ struct AnalysisTab: View {
                       _ yStep: Double, _ color: Color) -> some View {
         if useSwiftCharts, #available(iOS 16, *) {
             LineChartSC(points: model.points, value: value, xRange: xRange, yRange: yRange, color: color)
-                .frame(maxHeight: .infinity)
+                .frame(height: 170)
         } else {
             LineChart(points: model.points, value: value, xRange: xRange, yRange: yRange, yStep: yStep, color: color)
-                .frame(maxHeight: .infinity)
+                .frame(height: 170)
         }
     }
 
@@ -85,59 +102,64 @@ struct AnalysisTab: View {
     }
 
     var body: some View {
-        VStack(spacing: 6) {
-            DevicePicker(ble: ble)
-            if let p = model.loading {
-                ProgressView("前の記録を読み込み中", value: p).font(.caption)
-            } else if !model.resumedNote.isEmpty {
-                Text(model.resumedNote).font(.caption).foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            header("心拍数", hrText)
-            line({ $0.hr }, hrRange, 20, .red)
-            header("RiR", rirText)
-            line({ $0.rir }, 0...1, 0.2, .blue)
-            Text("時間 [分]").font(.caption2).foregroundColor(.secondary)
-            HStack(alignment: .top, spacing: 12) {
-                Group {
-                    if useSwiftCharts, #available(iOS 16, *) {
-                        ScatterChartSC(points: model.points, xMax: 140)
-                    } else {
-                        ScatterChart(points: model.points, xMax: 140,
-                                     yLabel: String(format: "ΣRiR/%.0f", model.settings.sumrirSpan))
+        ScrollView {
+            VStack(spacing: 14) {
+                DevicePicker(ble: ble)
+                if let p = model.loading {
+                    ProgressView("前の記録を読み込み中", value: p).font(.caption)
+                } else if !model.resumedNote.isEmpty {
+                    Text(model.resumedNote).font(.caption).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                card {
+                    HStack {
+                        Text("信号品質 ").foregroundColor(.secondary) + Text(qualityLabel.0).foregroundColor(qualityLabel.1).bold()
+                        Spacer()
+                        Text(model.state.rawValue).foregroundColor(stateColor).bold()
+                    }
+                    .font(.subheadline)
+                }
+                card {
+                    header("心拍数", hrText, .red)
+                    line({ $0.hr }, hrRange, 20, .red)
+                }
+                card {
+                    header("RiR", rirText, .blue)
+                    line({ $0.rir }, 0...1, 0.2, .blue)
+                    Text("横軸: 時間 [分]").font(.caption2).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                card {
+                    Text("ΔHR と ΣRiR").font(.subheadline).foregroundColor(.secondary)
+                    Group {
+                        if useSwiftCharts, #available(iOS 16, *) {
+                            ScatterChartSC(points: model.points, xMax: 140)
+                        } else {
+                            ScatterChart(points: model.points, xMax: 140,
+                                         yLabel: String(format: "ΣRiR/%.0f", model.settings.sumrirSpan))
+                        }
+                    }
+                    .frame(height: 220)
+                    Divider()
+                    HStack(alignment: .top, spacing: 16) {
+                        value("ΔHR", model.points.last.map { String(format: "%.0f", $0.dHR) } ?? "--")
+                        value(String(format: "ΣRiR/%.0f", model.settings.sumrirSpan),
+                              model.points.last?.sumrirPerSpan.map { String(format: "%.3f", $0) } ?? "--")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("安静時心拍").font(.caption).foregroundColor(.secondary)
+                            TextField("60", text: $hr0Text)
+                                .keyboardType(.numbersAndPunctuation)
+                                .submitLabel(.done)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(maxWidth: 80)
+                                .onSubmit { submitHr0() }
+                        }
                     }
                 }
-                .frame(width: 190, height: 170)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("安静時心拍").font(.caption)
-                    TextField("60", text: $hr0Text)
-                        .keyboardType(.numbersAndPunctuation)
-                        .submitLabel(.done)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { submitHr0() }
-                    Text("ΔHR").font(.caption)
-                    Text(model.points.last.map { String(format: "%.0f", $0.dHR) } ?? "--")
-                        .font(.body.monospacedDigit())
-                    Text(String(format: "ΣRiR/%.0f", model.settings.sumrirSpan)).font(.caption)
-                    Text(model.points.last?.sumrirPerSpan.map { String(format: "%.3f", $0) } ?? "--")
-                        .font(.body.monospacedDigit())
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Divider()
-            HStack {
-                Text("信号品質: ") + Text(qualityLabel.0).foregroundColor(qualityLabel.1).bold()
-                Spacer()
-                Divider().frame(height: 18)
-                Spacer()
-                Text(model.state.rawValue).foregroundColor(stateColor).bold()
-            }
-            .font(.subheadline)
-            .padding(.bottom, 6)
+            .padding(16)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .ignoresSafeArea(.keyboard)
+        .dismissKeyboardOnScroll()
         .onReceive(model.$settings) { hr0Text = String(format: "%.0f", $0.hr0) }
         .alert("安静時心拍を変えて、今の記録を最初から解析し直します", isPresented: $askRestart) {
             Button("変更する") {
