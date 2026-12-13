@@ -3,6 +3,7 @@ import SwiftUI
 /// 設定タブ: グラフの時間範囲と、解析の設定。
 struct SettingsTab: View {
     @ObservedObject var model: AnalysisModel
+    let ble: BLEManager
     @AppStorage("rangeMinutes") private var rangeMinutes = 10.0
     @AppStorage("rangeAll") private var rangeAll = false
     @AppStorage("useSwiftCharts") private var useSwiftCharts = false
@@ -81,7 +82,7 @@ struct SettingsTab: View {
                     }
             }
             Section("起動時") {
-                Toggle("心電計を探す", isOn: $autoScanDevice)
+                Toggle("前回の心電計につなぎ、ほかの心電計を探す", isOn: $autoScanDevice)
                 Toggle("PCを探す", isOn: $autoFindPC)
             }
             Section("解析") {
@@ -89,7 +90,7 @@ struct SettingsTab: View {
                 field("平均する時間 [秒]", $intSpan)
                 field("有効になるまでの時間 [秒]", $validSpan)
                 field("ΣRiRの積算時間 [秒]", $sumrirSpan)
-                Button("この値で今の記録を解析し直す") { askApply = true }
+                Button("この値で今の記録を解析し直す(全台)") { askApply = true }
                     .disabled(draft == nil || draft == model.settings)
                 Button("既定値に戻す") { fill(AnalysisSettings()) }
             }
@@ -104,11 +105,11 @@ struct SettingsTab: View {
             resumeText = String(format: "%g", resumeMinutes)
         }
         .alert("今の記録を、新しい設定で最初から解析し直します", isPresented: $askApply) {
-            Button("やり直す") { if let d = draft { model.reanalyze(with: d) } }
+            Button("やり直す") { if let d = draft { ble.allModels.forEach { $0.reanalyze(with: d) } } }
             Button("やめる", role: .cancel) {}
         }
-        .alert("今の記録を終えて、新しい記録を始めます。今の記録は履歴タブに残ります", isPresented: $askRestart) {
-            Button("新しい記録を始める", role: .destructive) { model.restart() }
+        .alert("全台の今の記録を終えて、新しい記録を始めます。今の記録は履歴タブに残ります", isPresented: $askRestart) {
+            Button("新しい記録を始める", role: .destructive) { ble.allModels.forEach { $0.restart() } }
             Button("やめる", role: .cancel) {}
         }
     }

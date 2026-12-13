@@ -1,4 +1,5 @@
-"""iPhoneアプリの解析結果(心拍数・RiR)をPCのウィンドウに表示する。複数のiPhoneを同時に表示できる。
+"""iPhoneアプリの解析結果(心拍数・RiR)をPCのウィンドウに表示する。複数のiPhone・複数の心電計を同時に表示できる。
+(iPhone名, 心電計)ごとに1行で表示する。
 PCでは解析しない。iPhoneが計算した値をそのまま描く。
 
 使い方:
@@ -9,6 +10,7 @@ iPhoneアプリの「接続」タブでこのPCを選び、「PCに解析結果�
 通信: WebSocket(TLSで暗号化、relay_tls.py)、ポート9751。初回はiPhoneに出る確認コードが、ウィンドウのコードと同じか確かめる。
 iPhoneは1秒に1回、JSONの文字メッセージを1つ送る。
     name      iPhoneの名前
+    device    心電計の製造番号(読めるまでは名前)。1台のiPhoneに複数の心電計をつなぐと、心電計ごとに届く
     elapsed   測定開始からの経過秒
     hr, rir   最新の心拍数[bpm]とRiR(まだ無ければ null)
     validSec, validSpan   RiRが出るまでに溜まった秒数と、必要な秒数
@@ -32,7 +34,7 @@ STATE_COLORS = {"安静": "green", "軽い動き": "darkorange", "運動": "red"
 
 
 class Phone:
-    """iPhone 1台ぶんの受信内容。"""
+    """心電計1台ぶん(iPhone名と心電計の組)の受信内容。"""
 
     def __init__(self, name):
         self.name = name
@@ -55,7 +57,7 @@ class Phone:
 
 
 class Monitor:
-    """受信した内容を iPhone の名前ごとに持つ。受信は別スレッド、描画はメインスレッド。"""
+    """受信した内容を (iPhone名, 心電計) ごとに持つ。受信は別スレッド、描画はメインスレッド。"""
 
     def __init__(self):
         self.phones = {}
@@ -64,18 +66,21 @@ class Monitor:
     def on_message(self, text):
         msg = json.loads(text)
         name = str(msg.get("name") or "iPhone")
+        device = str(msg.get("device") or "")
+        key = (name, device)
         with self.lock:
-            p = self.phones.get(name)
+            p = self.phones.get(key)
             if p is None:
-                p = self.phones[name] = Phone(name)
+                p = self.phones[key] = Phone(f"{name} / {device}" if device else name)
             p.connected = True
             p.update(msg)
-        return name
+        return key
 
-    def on_close(self, name):
+    def on_close(self, keys):
         with self.lock:
-            if name in self.phones:
-                self.phones[name].connected = False
+            for k in keys:
+                if k in self.phones:
+                    self.phones[k].connected = False
 
     def snapshot(self):
         with self.lock:
@@ -97,16 +102,15 @@ async def serve(monitor, port, ready=None):
     import websockets
 
     async def handler(ws):
-        name = None
+        keys = set()   # この接続で届いた (iPhone名, 心電計)。1つの接続に複数の心電計が載る
         try:
             async for text in ws:
                 if isinstance(text, str):
-                    name = monitor.on_message(text)
+                    keys.add(monitor.on_message(text))
         except websockets.ConnectionClosed:
             pass
         finally:
-            if name:
-                monitor.on_close(name)
+            monitor.on_close(keys)
 
     zc = None
     try:  # iPhoneアプリの「PCを探す」に出るようにする(Bonjour)
@@ -130,7 +134,7 @@ async def serve(monitor, port, ready=None):
 
 
 def draw(fig, phones, minutes):
-    """ウィンドウ全体を描き直す。iPhone 1台につき1行(左から 数値 / 心拍数 / RiR)。"""
+    """ウィンドウ全体を描き直す。心電計1台につき1行(左から 数値 / 心拍数 / RiR)。"""
     fig.clf()
     if not phones:
         fig.text(0.5, 0.55, "iPhoneからの接続を待っています", ha="center", va="center", fontsize=16)

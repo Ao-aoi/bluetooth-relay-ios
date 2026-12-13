@@ -2,7 +2,8 @@ import SwiftUI
 
 /// 履歴タブ: 過去の記録の一覧。選ぶと、その記録を解析し直してグラフを出す。
 struct HistoryTab: View {
-    @ObservedObject var model: AnalysisModel
+    @ObservedObject var ble: BLEManager
+    private var model: AnalysisModel { ble.selectedModel }
     @State private var files: [RecordFile] = []
     @State private var deleting: RecordFile? = nil
 
@@ -15,6 +16,11 @@ struct HistoryTab: View {
 
     private func reload() { files = RecordStore.list() }
 
+    /// いずれかの心電計が今書いている記録か。
+    private func recording(_ f: RecordFile) -> Bool {
+        ble.devices.contains { $0.analysis.recorder.url == f.url }
+    }
+
     var body: some View {
         NavigationContainer {
             List {
@@ -22,16 +28,19 @@ struct HistoryTab: View {
                 ForEach(files) { f in
                     NavigationLink(destination: HistoryDetail(file: f, settings: model.settings)) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(HistoryTab.dateFormat.string(from: f.start))
+                            HStack {
+                                Text(HistoryTab.dateFormat.string(from: f.start))
+                                if !f.tag.isEmpty { Text(f.tag).foregroundColor(.secondary) }
+                            }
                             HStack {
                                 Text(String(format: "約%.0f分", f.approxSeconds / 60))
-                                if f.url == model.recorder.url { Text("記録中").foregroundColor(.red) }
+                                if recording(f) { Text("記録中").foregroundColor(.red) }
                             }
                             .font(.caption).foregroundColor(.secondary)
                         }
                     }
                     .swipeActions {
-                        if f.url != model.recorder.url {
+                        if !recording(f) {
                             Button("削除", role: .destructive) { deleting = f }
                         }
                     }

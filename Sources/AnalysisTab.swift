@@ -3,6 +3,7 @@ import SwiftUI
 /// 解析タブ: 心拍数とRiRのグラフ、散布図、信号品質と状態。
 struct AnalysisTab: View {
     @ObservedObject var model: AnalysisModel
+    @ObservedObject var ble: BLEManager
     @AppStorage("rangeMinutes") private var rangeMinutes = 10.0   // グラフの時間範囲[分]
     @AppStorage("rangeAll") private var rangeAll = false          // 測定の全体を表示する
     @AppStorage("useSwiftCharts") private var useSwiftCharts = false
@@ -85,6 +86,7 @@ struct AnalysisTab: View {
 
     var body: some View {
         VStack(spacing: 6) {
+            DevicePicker(ble: ble)
             if let p = model.loading {
                 ProgressView("前の記録を読み込み中", value: p).font(.caption)
             } else if !model.resumedNote.isEmpty {
@@ -141,7 +143,7 @@ struct AnalysisTab: View {
             Button("変更する") {
                 var s = model.settings
                 s.hr0 = Double(hr0Text) ?? s.hr0
-                model.reanalyze(with: s)
+                ble.allModels.forEach { $0.reanalyze(with: s) }
             }
             Button("やめる", role: .cancel) { hr0Text = String(format: "%.0f", model.settings.hr0) }
         }

@@ -1,21 +1,61 @@
 import Foundation
 import CoreBluetooth
 
-/// 心電計の通知(心電図・動き・5秒ごと)を購読し、受け取ったバイト列を加工せずに RelayClient へ渡す。
-/// 心電図と動きは AnalysisModel にも渡して、アプリの中で解析する。
-/// 書き込みは一切しない。
-final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    @Published var status = "待機中"
-    @Published var scanning = false
-    @Published var deviceName = ""   // 接続中の心電計の名前
-    @Published var serial = ""       // 接続中の心電計の製造番号(0031 の読み出し値から)
+/// 接続している心電計1台ぶん。解析(AnalysisModel)も1台に1つ持つ。
+final class Device: NSObject, ObservableObject, Identifiable {
+    let id: UUID                       // CoreBluetooth の識別子(このiPhoneの中でだけ有効)
+    let peripheral: CBPeripheral
+    let analysis: AnalysisModel
+    @Published var name: String
+    @Published var serial = ""         // 製造番号(0031 の読み出し値から)
+    @Published var status = "接続中..."
+    @Published var connected = false
     @Published var counts: [UInt8: Int] = [:]
 
-    private let analysis: AnalysisModel
+    init(peripheral: CBPeripheral, name: String, mirror: MirrorClient) {
+        self.id = peripheral.identifier
+        self.peripheral = peripheral
+        self.name = name
+        self.analysis = AnalysisModel(tag: Device.fileTag(name), mirror: mirror)
+        super.init()
+        analysis.deviceID = name
+    }
+
+    /// PCへ送るときの機器の識別子。製造番号が読めていればそれ、まだなら名前。
+    var key: String { serial.isEmpty ? name : serial }
+
+    /// 画面に出す名前。
+    var label: String { serial.isEmpty ? name : "\(name)(\(serial))" }
+
+    /// 記録ファイル名に入れる文字列(英数字と - だけにする)。
+    static func fileTag(_ s: String) -> String {
+        String(s.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") ? $0 : "-" })
+    }
+}
+
+/// 見つけたが、まだつないでいない心電計。
+struct FoundDevice: Identifiable {
+    let id: UUID
+    let name: String
+    let rssi: Int
+}
+
+/// 複数の心電計の通知(心電図・動き・5秒ごと)を購読し、受け取ったバイト列を加工せずに RelayClient へ渡す。
+/// 心電図と動きは機器ごとの AnalysisModel にも渡して、アプリの中で解析する。
+/// 書き込みは一切しない。
+final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    @Published var bluetoothOn = false
+    @Published var scanning = false
+    @Published private(set) var devices: [Device] = []       // つないでいる(つなぎたい)心電計
+    @Published private(set) var found: [FoundDevice] = []     // 見つけたが、つないでいない心電計
+    @Published var selectedID: UUID? = nil                    // 解析・履歴・設定タブで見る心電計
+
+    let mirror = MirrorClient()
+    /// 心電計がまだ1台もないときに画面に出す、空の解析。
+    let placeholder: AnalysisModel
+
     private let relay: RelayClient
     private var central: CBCentralManager!
-    private var peripheral: CBPeripheral?
-    private var wantConnection = false
 
     private func uuid(_ s: String) -> CBUUID { CBUUID(string: "0e97\(s)-ec52-42ce-9075-c027350fb893") }
     private lazy var svcMain = uuid("0010")   // 0011 ECG, 0012 motion
@@ -23,69 +63,139 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private lazy var svcInfo = uuid("0030")   // 0031 機器情報(読み出しのみ)
     private lazy var chInfo = uuid("0031")
     private lazy var kinds: [CBUUID: UInt8] = [uuid("0011"): 0x01, uuid("0012"): 0x02, uuid("0021"): 0x03]
+    private static let savedKey = "connectedDevices"   // 前回つないでいた心電計(起動時に自動でつなぐ)
 
-    init(relay: RelayClient, analysis: AnalysisModel) {
+    init(relay: RelayClient) {
         self.relay = relay
-        self.analysis = analysis
+        self.placeholder = AnalysisModel(tag: nil, mirror: nil)
         super.init()
+        mirror.onOpen = { [weak self] in self?.devices.forEach { $0.analysis.mirrorOpened() } }
         central = CBCentralManager(delegate: self, queue: .main,
                                    options: [CBCentralManagerOptionRestoreIdentifierKey: "bluetooth-relay"])
     }
 
-    func start() {
-        wantConnection = true
-        guard central.state == .poweredOn else { status = "Bluetoothをオンにしてください"; return }
-        if let p = peripheral { central.connect(p); status = "再接続中..."; scanning = true; return }
+    var selected: Device? { devices.first { $0.id == selectedID } ?? devices.first }
+    var selectedModel: AnalysisModel { selected?.analysis ?? placeholder }
+    var allModels: [AnalysisModel] { devices.isEmpty ? [placeholder] : devices.map { $0.analysis } }
+
+    // MARK: 操作
+
+    func startScan() {
+        guard central.state == .poweredOn else { return }
         scanning = true
-        status = "心電計を探しています..."
-        central.scanForPeripherals(withServices: nil, options: nil)
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     }
 
-    func stop() {
-        wantConnection = false
+    func stopScan() {
         scanning = false
         central.stopScan()
-        if let p = peripheral { central.cancelPeripheralConnection(p) }
-        status = "停止中"
     }
 
+    /// 見つけた心電計につなぐ。
+    func connect(_ id: UUID) {
+        guard let p = central.retrievePeripherals(withIdentifiers: [id]).first else { return }
+        let name = found.first { $0.id == id }?.name ?? p.name ?? "kokolog"
+        found.removeAll { $0.id == id }
+        add(p, name: name)
+    }
+
+    /// 見つけた心電計に全部つなぐ。
+    func connectAllFound() {
+        for f in found { connect(f.id) }
+    }
+
+    /// 1台を切る。解析と記録はそこで終わる(記録は履歴に残る)。
+    func disconnect(_ d: Device) {
+        central.cancelPeripheralConnection(d.peripheral)
+        d.analysis.recorder.close()
+        devices.removeAll { $0.id == d.id }
+        if selectedID == d.id { selectedID = devices.first?.id }
+        save()
+    }
+
+    func disconnectAll() {
+        for d in devices { disconnect(d) }
+    }
+
+    /// 起動時: 前回つないでいた心電計に、もう一度つなぐ。無ければ探し始める。
+    func autoStart() {
+        guard central.state == .poweredOn else { wantAuto = true; return }
+        let ids = (UserDefaults.standard.stringArray(forKey: Self.savedKey) ?? []).compactMap(UUID.init)
+        for p in central.retrievePeripherals(withIdentifiers: ids) where device(p) == nil {
+            add(p, name: p.name ?? "kokolog")
+        }
+        startScan()
+    }
+    private var wantAuto = false
+
+    private func add(_ p: CBPeripheral, name: String) {
+        let d = device(p) ?? {
+            let d = Device(peripheral: p, name: name, mirror: mirror)
+            devices.append(d)
+            if selectedID == nil { selectedID = d.id }
+            return d
+        }()
+        p.delegate = self
+        d.status = "接続中..."
+        central.connect(p)
+        save()
+    }
+
+    private func device(_ p: CBPeripheral) -> Device? { devices.first { $0.id == p.identifier } }
+
+    private func save() {
+        UserDefaults.standard.set(devices.map { $0.id.uuidString }, forKey: Self.savedKey)
+    }
+
+    // MARK: CBCentralManagerDelegate
+
     func centralManagerDidUpdateState(_ c: CBCentralManager) {
-        if c.state == .poweredOn, wantConnection { start() }
+        bluetoothOn = c.state == .poweredOn
+        guard bluetoothOn else { scanning = false; return }
+        for d in devices where !d.connected { central.connect(d.peripheral) }   // 復元した分
+        if wantAuto { wantAuto = false; autoStart() }
     }
 
     func centralManager(_ c: CBCentralManager, willRestoreState dict: [String: Any]) {
-        if let ps = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral], let p = ps.first {
-            peripheral = p; p.delegate = self; wantConnection = true; deviceName = p.name ?? ""
+        // バックグラウンドで終了されたあとの復元。全台分つなぎ直す。
+        for p in dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? [] where device(p) == nil {
+            let d = Device(peripheral: p, name: p.name ?? "kokolog", mirror: mirror)
+            p.delegate = self
+            devices.append(d)
+            if p.state == .connected { d.connected = true; d.status = "受信中"; p.discoverServices([svcMain, svcMisc, svcInfo]) }
         }
+        if selectedID == nil { selectedID = devices.first?.id }
     }
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
-        guard name.lowercased().hasPrefix("kokolog") else { return }
-        central.stopScan()
-        peripheral = p
-        p.delegate = self
-        deviceName = name
-        status = "\(name) に接続中..."
-        central.connect(p)
+        guard name.lowercased().hasPrefix("kokolog"), device(p) == nil else { return }
+        let f = FoundDevice(id: p.identifier, name: name, rssi: RSSI.intValue)
+        if let i = found.firstIndex(where: { $0.id == f.id }) { found[i] = f } else { found.append(f) }
     }
 
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
-        status = "接続しました。サービスを調べています..."
-        serial = ""
+        guard let d = device(p) else { central.cancelPeripheralConnection(p); return }
+        d.connected = true
+        d.status = "サービスを調べています..."
         p.discoverServices([svcMain, svcMisc, svcInfo])
     }
 
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        status = "接続に失敗。再試行します"
-        if wantConnection { central.connect(p) }
+        guard let d = device(p) else { return }
+        d.status = "接続に失敗。再試行します"
+        central.connect(p)
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        status = "切れました。自動で再接続します"
-        if wantConnection { central.connect(p) }   // 電波が戻れば自動でつながる(背景でも有効)
+        guard let d = device(p) else { return }   // 自分で切った機器はここで終わり
+        d.connected = false
+        d.status = "切れました。自動で再接続します"
+        central.connect(p)   // その機器だけ。電波が戻れば自動でつながる(背景でも有効)
     }
+
+    // MARK: CBPeripheralDelegate
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         for s in p.services ?? [] { p.discoverCharacteristics(Array(kinds.keys) + [chInfo], for: s) }
@@ -98,20 +208,23 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         for ch in s.characteristics ?? [] where ch.uuid == chInfo && ch.properties.contains(.read) {
             p.readValue(for: ch)              // 機器情報の読み出し(書き込みなし)
         }
-        status = "受信中"
+        device(p)?.status = "受信中"
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
-        if ch.uuid == chInfo, let data = ch.value {
+        guard let d = device(p), let data = ch.value else { return }
+        if ch.uuid == chInfo {
             // 形式: "FW01.01/製造番号/モード/メモリ/電池"
             let text = String(decoding: data, as: UTF8.self)
             let parts = text.split(separator: "/")
-            serial = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters)) : text
+            let s = parts.count > 1 ? String(parts[1]) : text
+            d.serial = s.trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
+            d.analysis.deviceID = d.key
             return
         }
-        guard let kind = kinds[ch.uuid], let data = ch.value else { return }
-        counts[kind, default: 0] += 1
-        if kind == 0x01 || kind == 0x02 { analysis.receive(kind: kind, data: data) }
-        relay.send(kind: kind, packet: data)
+        guard let kind = kinds[ch.uuid] else { return }
+        d.counts[kind, default: 0] += 1
+        if kind == 0x01 || kind == 0x02 { d.analysis.receive(kind: kind, data: data) }
+        relay.send(kind: kind, device: d.key, packet: data)
     }
 }
