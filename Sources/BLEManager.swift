@@ -6,6 +6,8 @@ final class Device: NSObject, ObservableObject, Identifiable {
     let id: UUID                       // CoreBluetooth の識別子(このiPhoneの中でだけ有効)
     let peripheral: CBPeripheral
     let analysis: AnalysisModel
+    /// 記録ファイル名に入れる文字列。心電計の名前は全台同じなので、機器の識別子から作る。
+    let tag: String
     @Published var name: String
     @Published var serial = ""         // 製造番号(0031 の読み出し値から)
     @Published var status = "接続中..."
@@ -16,7 +18,9 @@ final class Device: NSObject, ObservableObject, Identifiable {
         self.id = peripheral.identifier
         self.peripheral = peripheral
         self.name = name
-        self.analysis = AnalysisModel(tag: Device.fileTag(name), mirror: mirror)
+        let tag = Device.fileTag(peripheral.identifier)
+        self.tag = tag
+        self.analysis = AnalysisModel(tag: tag, mirror: mirror)
         super.init()
         analysis.deviceID = name
     }
@@ -27,9 +31,11 @@ final class Device: NSObject, ObservableObject, Identifiable {
     /// 画面に出す名前。
     var label: String { serial.isEmpty ? name : "\(name)(\(serial))" }
 
-    /// 記録ファイル名に入れる文字列(英数字と - だけにする)。
-    static func fileTag(_ s: String) -> String {
-        String(s.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") ? $0 : "-" })
+    /// 記録ファイル名に入れる文字列: "kk" + 識別子の先頭8文字(英数字だけ)。
+    /// 心電計の名前(kokologECG)は全台同じで、同じ秒に記録を始めるとファイル名がかぶるため、名前は使わない。
+    /// 識別子は同じiPhoneの中では変わらないので、開き直したときの「続きから」も同じ心電計の記録だけを読む。
+    static func fileTag(_ id: UUID) -> String {
+        "kk" + String(id.uuidString.prefix(8))
     }
 }
 
@@ -220,6 +226,7 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             let s = parts.count > 1 ? String(parts[1]) : text
             d.serial = s.trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
             d.analysis.deviceID = d.key
+            if !d.serial.isEmpty { RecordStore.setSerial(d.serial, forTag: d.tag) }
             return
         }
         guard let kind = kinds[ch.uuid] else { return }

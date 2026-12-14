@@ -30,7 +30,7 @@ struct HistoryTab: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack {
                                 Text(HistoryTab.dateFormat.string(from: f.start))
-                                if !f.tag.isEmpty { Text(f.tag).foregroundColor(.secondary) }
+                                if !f.tag.isEmpty { Text(RecordStore.serial(forTag: f.tag) ?? f.tag).foregroundColor(.secondary) }
                             }
                             HStack {
                                 Text(String(format: "約%.0f分", f.approxSeconds / 60))

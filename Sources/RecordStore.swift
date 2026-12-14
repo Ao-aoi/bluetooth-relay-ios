@@ -6,7 +6,7 @@ struct RecordFile: Identifiable, Hashable {
     let start: Date          // 記録を始めた時刻(ファイル名から)
     let modified: Date       // 最後に書き込んだ時刻
     let bytes: Int
-    let tag: String          // 心電計の名前(ファイル名から。複数台対応より前の記録は空)
+    let tag: String          // 心電計ごとの識別子(ファイル名から。複数台対応より前の記録は空)
     var id: URL { url }
     /// おおよその記録時間[秒]。心電(107バイト)と動き(43バイト)が1秒に5個ずつ届く前提。
     var approxSeconds: Double { Double(bytes) / 750.0 }
@@ -29,7 +29,22 @@ enum RecordStore {
         return f
     }()
 
-    /// tag(心電計の名前)を付けると rec_日時_tag.bin、無ければ rec_日時.bin。
+    /// 記録の tag(機器の識別子から作った文字列)と、その心電計の製造番号の対応。履歴で製造番号を出すのに使う。
+    private static let serialKey = "serialByTag"
+
+    static func setSerial(_ serial: String, forTag tag: String) {
+        var m = UserDefaults.standard.dictionary(forKey: serialKey) as? [String: String] ?? [:]
+        guard m[tag] != serial else { return }
+        m[tag] = serial
+        UserDefaults.standard.set(m, forKey: serialKey)
+    }
+
+    /// tag の心電計の製造番号。まだ読めていなければ nil。
+    static func serial(forTag tag: String) -> String? {
+        (UserDefaults.standard.dictionary(forKey: serialKey) as? [String: String])?[tag]
+    }
+
+    /// tag(心電計ごとの識別子)を付けると rec_日時_tag.bin、無ければ rec_日時.bin。
     static func newURL(tag: String) -> URL {
         let stem = "rec_\(nameFormat.string(from: Date()))" + (tag.isEmpty ? "" : "_\(tag)")
         return folder.appendingPathComponent("\(stem).bin")
