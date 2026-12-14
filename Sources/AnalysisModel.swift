@@ -71,6 +71,7 @@ final class AnalysisModel: ObservableObject {
     private let mirror: MirrorClient?
     private let tag: String?        // 記録ファイル名に入れる心電計の名前(nil なら記録しない)
     private var mirrored = 0        // PCへ送り終えた拍の数
+    private var waveSent = 0        // PCへ送り終えた心電図のサンプル(通し番号)
     private static let mirrorHistory = 3600   // PCにつながったときに送り直す拍の数(最大)
     static let waveLength = 1250    // 250Hz × 5秒
 
@@ -92,6 +93,7 @@ final class AnalysisModel: ObservableObject {
     /// PCの表示とつながった(つながり直した)。直近の拍をまとめて送り直す。
     func mirrorOpened() {
         mirrored = max(0, points.count - AnalysisModel.mirrorHistory)
+        waveSent = 0                // 手元にある直近10秒の心電図を送り直す
         sendMirror()
     }
 
@@ -103,10 +105,17 @@ final class AnalysisModel: ObservableObject {
 
     /// 解析結果をPCへ送る。前回送った後に増えた拍だけを付ける。
     /// "from" は beats の先頭が何拍目かを表す。PCはそこから後ろを置き換える。
+    /// 心電図も、前回送った後に届いた分(記録値そのまま、250Hz)を "wave" に付ける。
+    /// "waveStart" は wave の先頭の通し番号、"peaks" は直近3秒のR波の通し番号。
     private func sendMirror() {
         guard let mirror, mirror.connected, tag != nil else { return }
         let new = points[min(mirrored, points.count)...]
         let beats: [[Any]] = new.map { [$0.t, $0.hr, $0.rir.map { $0 as Any } ?? NSNull()] }
+        let e = session.ecg
+        if waveSent > e.n { waveSent = 0 }      // 解析をやり直した
+        let waveStart = max(waveSent, e.n - e.adc.count)
+        let wave = e.adc.suffix(e.n - waveStart).map { Int($0) }
+        let peaks = e.kept.suffix(20).filter { $0 >= e.n - 3 * e.fs }
         mirror.send([
             "name": AnalysisModel.deviceLabel,
             "device": deviceID,
@@ -119,8 +128,13 @@ final class AnalysisModel: ObservableObject {
             "state": state.rawValue,
             "from": min(mirrored, points.count),
             "beats": beats,
+            "fs": e.fs,
+            "waveStart": waveStart,
+            "wave": wave,
+            "peaks": Array(peaks),
         ])
         mirrored = points.count
+        waveSent = e.n
     }
 
     private static func makeSession(_ s: AnalysisSettings) -> EcgSession {
@@ -230,6 +244,7 @@ final class AnalysisModel: ObservableObject {
         heartRate = nil; rir = nil; validSec = 0; quality = nil
         state = .unknown; lostPackets = 0; elapsed = 0
         mirrored = 0
+        waveSent = 0
         sendMirror()
     }
 }
