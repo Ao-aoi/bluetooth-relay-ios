@@ -224,10 +224,10 @@ class Display:
         self.ecg_seconds = ecg_seconds
         self.mode = 0            # 0 = 全部、k = k台目
         self.count = 0
-        self.lanes = []          # [(何台目(0始まり), 軸, 波形の線, R波の印, 注記, 名前)]
+        self.lanes = []          # [(何台目(0始まり), 軸, 波形の線, R波の印, 注記)]
         self.bgs = []            # 心電図の欄の、線を除いた背景(心電図だけを描き直すのに使う)
         self.tabs = []           # [(文字, mode)]
-        self.rows = []           # [(数値の欄の軸, 何台目)]
+        self.rows = []           # [(名前の欄の軸, 何台目)]。心電図の左の名前は -1-何台目
         self.heads = {}          # 何台目 → いま右端に出しているサンプルの通し番号
         self.ylims = {}
         self.last_fast = time.time()
@@ -267,7 +267,11 @@ class Display:
                 return
         for ax, i in self.rows:
             if ev.inaxes is ax:
-                self.set_mode(i + 1)
+                if i < 0:                    # 心電図の左の名前
+                    i = -1 - i
+                    self.set_mode(i + 1 if self.mode == 0 else 0)
+                else:
+                    self.set_mode(i + 1)
                 return
 
     # ---- 大きさ ----
@@ -279,6 +283,39 @@ class Display:
         if n == 0:
             return 4.0
         return min(10.5, 0.9 + self.strip_height(n) + 2.6 * n)   # 画面に収まるよう上限を付ける
+
+    # ---- 文字を重ならないように並べる ----
+    def box_pt(self, ax):
+        """軸の幅と高さ[ポイント]。"""
+        pos = ax.get_position()
+        w, h = self.fig.get_size_inches()
+        return pos.width * w * 72, pos.height * h * 72
+
+    @staticmethod
+    def fit(text, size, width_pt):
+        """幅に収まらない文字は「…」で切る(日本語は1文字=字の大きさ、英数字は約0.6文字ぶんで見積もる)。"""
+        out, used = "", 0.0
+        for ch in text:
+            used += size * (1.0 if ord(ch) > 0x2E80 else 0.62)
+            if used > width_pt:
+                return out.rstrip() + "…"
+            out += ch
+        return out
+
+    def stack(self, ax, items, highlight=False):
+        """上から順に1行ずつ置く。欄の高さに収まらないときは、全部の字を同じ割合で小さくする。
+        items: [(文字, 大きさ, 色, 太字か)]"""
+        width, height = self.box_pt(ax)
+        need = sum(size * 1.35 for _, size, _, _ in items)
+        scale = max(0.5, min(1.0, height / need)) if need else 1.0
+        y = 0.0
+        for k, (text, size, color, bold) in enumerate(items):
+            s = size * scale
+            ax.annotate(self.fit(text, s, width - 4), xy=(0, 1), xycoords="axes fraction",
+                        xytext=(2, -y), textcoords="offset points", va="top", ha="left", fontsize=s,
+                        color=color, fontweight="bold" if bold else "normal", annotation_clip=False,
+                        bbox=dict(boxstyle="round,pad=0.2", fc="#fff3c4", ec="none") if (highlight and k == 0) else None)
+            y += s * 1.35
 
     # ---- 全体を描き直す(1秒に1回) ----
     def full(self):
@@ -293,15 +330,27 @@ class Display:
             fig.text(0.5, 0.40, "確認コード " + relay_tls.code(), ha="center", va="center", fontsize=20)
             return
         n = len(phones)
-        H = fig.get_size_inches()[1]
+        W, H = fig.get_size_inches()
         strip_h, rows_h = self.strip_height(n), 2.6 * n
-        outer = fig.add_gridspec(2, 1, height_ratios=[strip_h, rows_h], hspace=0.55 / ((strip_h + rows_h) / 2),
-                                 left=0.03, right=0.98, top=1 - 0.55 / H, bottom=0.45 / H)
+        # 左の文字の欄・心拍数・RiR の3列。心電図の欄も同じ列の幅にそろえる(左に名前、右2列ぶんに波形)
+        cols = dict(width_ratios=[1.25, 3, 3], wspace=0.12)
+        top, bottom = 1 - 0.6 / H, 0.55 / H
+        gap = 0.6                                  # 心電図の欄と下の行の間[インチ]
+        avg = (H * (top - bottom) - gap) / 2
+        outer = fig.add_gridspec(2, 1, height_ratios=[strip_h, rows_h], hspace=gap / max(avg, 0.1),
+                                 left=0.02, right=0.985, top=top, bottom=bottom)
+        gray = "gray"
 
-        # 切り替えボタン
-        x = 0.03
-        y = 1 - 0.27 / H
-        for mode, label in [(0, "全部")] + [(i + 1, f"{i + 1}  {short_name(p[0])}") for i, p in enumerate(phones)]:
+        # 切り替えボタン(上の端)
+        x = 0.02
+        y = 1 - 0.3 / H
+        renderer = fig.canvas.get_renderer()
+        names = [short_name(p[0]) for p in phones]
+        # ボタンが横に収まらないときは、製造番号の末尾6文字だけを出す
+        approx = sum(11 * 0.62 * (len(t) + 4) for t in names) + 60
+        if approx > fig.bbox.width * 0.95 * 72 / fig.dpi:
+            names = [t if len(t) <= 6 else "…" + t[-6:] for t in names]
+        for mode, label in [(0, "全部")] + [(i + 1, f"{i + 1} {t}") for i, t in enumerate(names)]:
             on = mode == self.mode
             color = "black" if mode == 0 else unit_color(mode - 1)
             t = fig.text(x, y, label, fontsize=11, va="center", ha="left", fontweight="bold" if on else "normal",
@@ -309,20 +358,21 @@ class Display:
                          bbox=dict(boxstyle="round,pad=0.35", fc=color if on else "white", ec=color, lw=1.2))
             self.tabs.append((t, mode))
             try:
-                bb = t.get_window_extent(fig.canvas.get_renderer())
-                x += bb.width / fig.bbox.width + 0.012
+                x += t.get_window_extent(renderer).width / fig.bbox.width + 0.01
             except Exception:
                 x += 0.012 + 0.012 * (len(label) + 2)
-        fig.text(0.98, y, "クリック、またはキー 0=全部 1〜9=各台 ←→ で切り替え", fontsize=9, color="gray",
-                 va="center", ha="right")
+        # 操作の説明は下の端に(ボタンと重ならないように)
+        fig.text(0.02, 0.16 / H, "切り替え: 上のボタン / 心電図か左の名前をクリック / キー 0=全部 1〜9=各台 ←→",
+                 fontsize=9, color=gray, va="center", ha="left")
 
         # 心電図
         show = list(range(n)) if self.mode == 0 else [self.mode - 1]
-        sub = outer[0].subgridspec(len(show), 1, hspace=0.08)
+        sub = outer[0].subgridspec(len(show), 3, hspace=0.1, **cols)
         for j, i in enumerate(show):
-            ax = fig.add_subplot(sub[j, 0])
             name, beats, last, connected = phones[i]
-            color = unit_color(i) if connected else "gray"
+            color = unit_color(i) if connected else gray
+            ax_l = fig.add_subplot(sub[j, 0]); ax_l.axis("off")
+            ax = fig.add_subplot(sub[j, 1:])
             line, = ax.plot([], [], color=color, lw=1.1, animated=True)
             marks, = ax.plot([], [], "v", color=color, ms=5, alpha=0.7, animated=True)
             ax.set_xlim(-self.ecg_seconds, 0)
@@ -332,26 +382,26 @@ class Display:
             ax.grid(which="major", color="#f2a0a0", alpha=0.6, lw=0.8)
             ax.grid(which="minor", color="#f2a0a0", alpha=0.25, lw=0.5)
             ax.tick_params(which="minor", length=0)
+            ax.tick_params(labelsize=8, pad=1)
             if j < len(show) - 1:
                 ax.tick_params(labelbottom=False)
             else:
-                ax.set_xlabel("秒(右端がいま)", fontsize=9)
+                ax.set_xlabel("秒(右端がいま)", fontsize=8, labelpad=1)
             hr = last.get("hr")
-            head = f"{i + 1}  {name}    " + ("--" if hr is None else f"{hr:.0f} bpm")
+            items = [(f"{i + 1}  {short_name(name)}", 12, color, True),
+                     ("--" if hr is None else f"{hr:.0f} bpm", 16, "red" if connected else gray, False)]
+            if " / " in name:
+                items.append((name.split(" / ", 1)[0], 9, gray, False))
             if not connected:
-                head += "    切断"
-            label = ax.text(0.005, 0.96, head, transform=ax.transAxes, fontsize=11, va="top", ha="left",
-                            color=color, fontweight="bold", animated=True,
-                            bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.8))
+                items.append(("切断", 10, gray, False))
+            self.stack(ax_l, items)
             note = ax.text(0.5, 0.5, "", transform=ax.transAxes, ha="center", va="center", fontsize=11,
-                           color="gray", animated=True)
-            self.lanes.append((i, ax, line, marks, note, label))
+                           color=gray, animated=True)
+            self.lanes.append((i, ax, line, marks, note))
+            self.rows.append((ax_l, -1 - i))     # 負の数: 心電図の左の名前(押すと全部 ⇄ その台)
 
         # 数値・心拍数・RiR
-        grid = outer[1].subgridspec(n, 3, width_ratios=[1.1, 3, 3], hspace=0.45, wspace=0.22)
-        # 台数が多くてウィンドウの高さが足りないときは、数値の文字を小さくする
-        row_in = (H - 0.9) * rows_h / (strip_h + rows_h) / n
-        fs_ = min(1.0, max(0.55, row_in / 2.4))
+        grid = outer[1].subgridspec(n, 3, hspace=0.35, **cols)
         for row, (name, beats, last, connected) in enumerate(phones):
             ax_t = fig.add_subplot(grid[row, 0]); ax_t.axis("off")
             ax_hr = fig.add_subplot(grid[row, 1])
@@ -367,33 +417,36 @@ class Display:
             shown = [b[1] for b in beats if b[0] / 60.0 >= start]
             ax_hr.set_ylim(min([50] + shown) - 5, max([120] + shown) + 5)
             ax_rir.set_ylim(0, 1)
-            ax_hr.set_ylabel("心拍数 [bpm]"); ax_rir.set_ylabel("RiR")
-            for ax in (ax_hr, ax_rir):
+            # 縦軸の名前は軸の中の左上に置く(左の文字の欄と重ならないように)
+            for ax, label in ((ax_hr, "心拍数 [bpm]"), (ax_rir, "RiR")):
+                ax.text(0.01, 0.97, label, transform=ax.transAxes, fontsize=9, va="top", ha="left", color="dimgray",
+                        bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
                 ax.grid(alpha=0.3)
+                ax.tick_params(labelsize=8, pad=1)
                 if row == n - 1:
-                    ax.set_xlabel("時間 [分]")
+                    ax.set_xlabel("時間 [分]", fontsize=9, labelpad=1)
+                else:
+                    ax.tick_params(labelbottom=False)
 
             hr, rir, q = last.get("hr"), last.get("rir"), last.get("quality")
             if rir is not None:
-                rir_text = f"{rir:.3f}"
+                rir_text = f"RiR {rir:.3f}"
             elif hr is None:
-                rir_text = "--"
+                rir_text = "RiR --"
             else:
-                rir_text = f"準備中 {min(last.get('validSec', 0), last.get('validSpan', 0)):.0f}/{last.get('validSpan', 0):.0f}秒"
-            gray = "gray"
-            selected = self.mode == row + 1
-            ax_t.text(0, 0.95, f"{row + 1}  {name}", fontsize=14 * fs_, fontweight="bold", va="top",
-                      color=unit_color(row) if connected else gray,
-                      bbox=dict(boxstyle="round,pad=0.25", fc="#fff3c4", ec="none") if selected else None)
-            ax_t.text(0, 0.72, "--" if hr is None else f"{hr:.0f} bpm", fontsize=20 * fs_, va="top",
-                      color="red" if connected else gray)
-            ax_t.text(0, 0.48, "RiR " + rir_text, fontsize=13 * fs_, va="top", color="blue" if connected else gray)
+                rir_text = f"RiR 準備中 {min(last.get('validSec', 0), last.get('validSpan', 0)):.0f}/{last.get('validSpan', 0):.0f}秒"
             qt, qc = QUALITY.get(q, ("--", gray))
-            ax_t.text(0, 0.28, "信号品質: " + qt, fontsize=11 * fs_, va="top", color=qc if connected else gray)
             state = str(last.get("state", "不明"))
-            ax_t.text(0, 0.12, state, fontsize=11 * fs_, va="top", color=STATE_COLORS.get(state, gray) if connected else gray)
+            items = [(f"{row + 1}  {short_name(name)}", 14, unit_color(row) if connected else gray, True)]
+            if " / " in name:
+                items.append((name.split(" / ", 1)[0], 9, gray, False))
+            items += [("--" if hr is None else f"{hr:.0f} bpm", 20, "red" if connected else gray, False),
+                      (rir_text, 13, "blue" if connected else gray, False),
+                      ("信号品質: " + qt, 11, qc if connected else gray, False),
+                      (state, 11, STATE_COLORS.get(state, gray) if connected else gray, False)]
             if not connected:
-                ax_t.text(0, -0.04, "切断", fontsize=11 * fs_, va="top", color=gray)
+                items.append(("切断", 11, gray, False))
+            self.stack(ax_t, items, highlight=self.mode == row + 1)
 
     # ---- 心電図の欄だけを描き直す ----
     def on_draw(self, ev):
@@ -411,9 +464,9 @@ class Display:
             if blit:
                 canvas.draw_idle()
             return
-        for (i, ax, line, marks, note, label), bg in zip(self.lanes, self.bgs):
+        for (i, ax, line, marks, note), bg in zip(self.lanes, self.bgs):
             canvas.restore_region(bg)
-            for a in (line, marks, label, note):
+            for a in (line, marks, note):
                 ax.draw_artist(a)
             if blit:
                 canvas.blit(ax.bbox)
@@ -425,7 +478,7 @@ class Display:
         dt = min(1.0, now - self.last_fast)
         self.last_fast = now
         waves = self.monitor.waves()
-        for i, ax, line, marks, note, label in self.lanes:
+        for i, ax, line, marks, note in self.lanes:
             if i >= len(waves):
                 continue
             wave, wave_end, wave_time, fs, peaks, connected = waves[i]
