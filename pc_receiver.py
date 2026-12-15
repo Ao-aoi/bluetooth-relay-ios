@@ -54,6 +54,7 @@ async def handler(ws):
     OUT.flush(); print("iPhone切断")
 
 async def main():
+    relay_tls.console_utf8()
     global OUT
     OUT = open(time.strftime("relay_%Y%m%d_%H%M%S.jsonl"), "a", encoding="utf-8")
     ip = local_ip()

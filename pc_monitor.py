@@ -479,14 +479,31 @@ class Display:
         self.paint()
 
 
-def japanese_font():
-    """このPCにある日本語フォントを1つ選ぶ。無いフォントを指定すると警告が出続けるため、あるものだけを使う。"""
+def japanese_fonts():
+    """文字化けしないよう、日本語フォントを選ぶ。
+    まず同梱のフォント(fonts/ipaexg.ttf、IPAexゴシック)を使い、足りない字はこのPCの日本語フォントで補う。
+    無いフォントを指定すると警告が出続けるため、あるものだけを並べる。"""
+    import os
+    import sys
     from matplotlib import font_manager
+    names = []
+    here = os.path.dirname(os.path.abspath(__file__))
+    for base in (here, os.path.dirname(os.path.abspath(sys.argv[0]))):
+        path = os.path.join(base, "fonts", "ipaexg.ttf")
+        if os.path.exists(path):
+            try:
+                font_manager.fontManager.addfont(path)
+                names.append(font_manager.FontProperties(fname=path).get_name())
+                break
+            except Exception as e:
+                print("同梱フォントを読めませんでした:", e)
     have = {f.name for f in font_manager.fontManager.ttflist}
-    for name in ["Yu Gothic", "Meiryo", "MS Gothic", "Hiragino Sans", "Noto Sans CJK JP", "IPAGothic"]:
-        if name in have:
-            return name
-    return "sans-serif"
+    for name in ["Yu Gothic", "Meiryo", "BIZ UDGothic", "MS Gothic", "Hiragino Sans", "Noto Sans CJK JP", "Noto Sans JP", "IPAGothic"]:
+        if name in have and name not in names:
+            names.append(name)
+    if not names:
+        print("日本語フォントが見つかりません。fonts フォルダの ipaexg.ttf を、このプログラムと同じ場所に置いてください。")
+    return names + ["DejaVu Sans"]
 
 
 def main():
@@ -495,10 +512,11 @@ def main():
     ap.add_argument("--ecg-seconds", type=float, default=6.0, help="心電図に表示する長さ[秒](既定6)")
     ap.add_argument("--port", type=int, default=PORT)
     args = ap.parse_args()
+    relay_tls.console_utf8()
 
     import matplotlib
     import matplotlib.pyplot as plt
-    matplotlib.rcParams["font.family"] = [japanese_font()]
+    matplotlib.rcParams["font.family"] = japanese_fonts()
     matplotlib.rcParams["axes.unicode_minus"] = False   # 日本語フォントに「−」が無いことがある
     matplotlib.rcParams["keymap.back"] = []       # ← → は心電図の切り替えに使う
     matplotlib.rcParams["keymap.forward"] = []

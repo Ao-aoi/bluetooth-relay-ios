@@ -1,7 +1,7 @@
 name: pc-monitor-exe
 on:
   push:
-    paths: ['pc_monitor.py', 'pc_receiver.py', 'pc_ble.py', 'relay_tls.py', 'pc_icon.ico', '.github/workflows/pc-monitor-exe.yml']
+    paths: ['pc_monitor.py', 'fonts/**', 'pc_receiver.py', 'pc_ble.py', 'relay_tls.py', 'pc_icon.ico', '.github/workflows/pc-monitor-exe.yml']
   workflow_dispatch:
 jobs:
   build:
@@ -15,7 +15,7 @@ jobs:
         run: pip install websockets zeroconf matplotlib cryptography bleak nuitka
       - name: exeを作る(Nuitka。Pythonが入っていないPCでも動く)
         run: |
-          python -m nuitka --onefile --assume-yes-for-downloads --enable-plugin=matplotlib --enable-plugin=tk-inter --include-package=zeroconf --include-package=websockets --include-package=cryptography --include-module=relay_tls --windows-icon-from-ico=pc_icon.ico --output-dir=dist pc_monitor.py
+          python -m nuitka --onefile --assume-yes-for-downloads --enable-plugin=matplotlib --enable-plugin=tk-inter --include-package=zeroconf --include-package=websockets --include-package=cryptography --include-module=relay_tls --include-data-files=fonts/ipaexg.ttf=fonts/ipaexg.ttf --windows-icon-from-ico=pc_icon.ico --output-dir=dist pc_monitor.py
           python -m nuitka --onefile --assume-yes-for-downloads --include-package=zeroconf --include-package=websockets --include-package=cryptography --include-module=relay_tls --windows-icon-from-ico=pc_icon.ico --output-dir=dist pc_receiver.py
           python -m nuitka --onefile --assume-yes-for-downloads --include-package=bleak --windows-icon-from-ico=pc_icon.ico --output-dir=dist pc_ble.py
       - uses: actions/upload-artifact@v4
