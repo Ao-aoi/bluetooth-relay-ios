@@ -1,7 +1,7 @@
 import Foundation
 
 /// 解析結果(心拍数・RiRなど)を、PCの pc_monitor.py へ WebSocket(wss://<PC>:9751、TLSで暗号化)で送る。
-/// 1秒に1回、JSONの文字メッセージを1つ送る。つながっていない間は送らない
+/// 1秒に1回、JSONの文字メッセージを1つ送る。PCからは、R波の検出の設定を変える指示が届くことがある。つながっていない間は送らない
 /// (つながり直したときに、AnalysisModel が直近の拍をまとめて送り直す)。
 final class MirrorClient: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     @Published var running = false
@@ -12,6 +12,7 @@ final class MirrorClient: NSObject, ObservableObject, URLSessionWebSocketDelegat
 
     static let port = 9751
     var onOpen: (() -> Void)?
+    var onCommand: (([String: Any]) -> Void)?   // PCからの指示(暗号化され、確認コードで照合したPCからだけ届く)
     private var task: URLSessionWebSocketTask?
     private var session: URLSession!
     private var retry: Timer?
@@ -48,12 +49,18 @@ final class MirrorClient: NSObject, ObservableObject, URLSessionWebSocketDelegat
         listen(t)
     }
 
-    /// PCからは何も送ってこないが、切断に気づくために受信を待つ。
+    /// PCからの指示(R波の検出の設定を変える、など)を受け取る。切断に気づくのにも使う。
+    /// 指示は {"cmd": "detect", "device": 心電計の製造番号, "detect": {...}} の形。
     private func listen(_ t: URLSessionWebSocketTask) {
         t.receive { [weak self] result in
             guard let self, t === self.task else { return }
             switch result {
-            case .success: self.listen(t)
+            case .success(let msg):
+                if case .string(let text) = msg, let data = text.data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                    DispatchQueue.main.async { self.onCommand?(obj) }
+                }
+                self.listen(t)
             case .failure: self.dropped()
             }
         }

@@ -131,7 +131,10 @@ struct HistoryDetail: View {
     private func analyze() async {
         guard let data = try? Data(contentsOf: file.url) else { progress = nil; return }
         let s = settings
-        let session = EcgSession(ecg: RealtimeECG(hr0: s.hr0, validSpan: s.validSpan, intSpan: s.intSpan, sumrirSpan: s.sumrirSpan))
+        // R波の検出は、その心電計で覚えている設定で(覚えていなければ既定値)
+        let detect = DetectStore.load(RecordStore.serial(forTag: file.tag) ?? "") ?? DetectSettings()
+        let session = EcgSession(ecg: RealtimeECG(hr0: s.hr0, validSpan: s.validSpan, intSpan: s.intSpan, sumrirSpan: s.sumrirSpan,
+                                                  detect: detect))
         await Task.detached(priority: .userInitiated) {
             Recording.replay([UInt8](data), into: session) { p in
                 Task { @MainActor in if progress != nil { progress = p } }

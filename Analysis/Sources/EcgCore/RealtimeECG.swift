@@ -1,12 +1,54 @@
 import Foundation
 
+/// R波の検出の設定。T波やU波をR波と取り違えるときに、見ながら変えられる。
+/// 既定値は、設定が無かったころの検出と同じ結果になる値。
+public struct DetectSettings: Equatable, Codable {
+    /// R波の向き。電極の付け方でR波が下向きになることがある。
+    public enum Polarity: Int, Codable, CaseIterable {
+        case up = 0      // 上向きの山だけを探す(既定)
+        case down = 1    // 下向きの谷を探す
+        case both = 2    // 上下どちらでも、振れの大きい方
+    }
+    /// R波どうしの最短の間隔[秒]。これより近い山は数えない。既定は心拍数230bpm相当(約0.26秒)。
+    /// T波はR波の0.25〜0.4秒後に来るので、0.35〜0.4秒に上げるとT波を拾いにくくなる(そのぶん数えられる最大の心拍数が下がる)。
+    public var minRRSec: Double
+    /// しきい値。前処理後の波形のばらつき(中央絶対偏差)の何倍突き出た山をR波の候補にするか。既定4。
+    public var threshold: Double
+    public var polarity: Polarity
+    /// 直近のR波の振幅(中央値)に対して、これより小さい山は捨てる割合。0なら使わない(既定)。
+    /// 0.5 にすると、R波の半分に届かないT波・U波を除ける。
+    public var ampGate: Double
+
+    public static let defaultMinRRSec = 60.0 / RiRConst.maxHR
+
+    public init(minRRSec: Double = DetectSettings.defaultMinRRSec, threshold: Double = 4.0,
+                polarity: Polarity = .up, ampGate: Double = 0) {
+        self.minRRSec = minRRSec
+        self.threshold = threshold
+        self.polarity = polarity
+        self.ampGate = ampGate
+    }
+
+    /// 変えられる範囲に収める(PCから届いた値にも使う)。
+    public func clamped() -> DetectSettings {
+        DetectSettings(minRRSec: min(max(minRRSec, 0.2), 0.6), threshold: min(max(threshold, 1.5), 15),
+                       polarity: polarity, ampGate: min(max(ampGate, 0), 0.9))
+    }
+
+    public var isDefault: Bool { self == DetectSettings() }
+    /// この間隔で数えられる最大の心拍数[bpm]
+    public var maxHR: Double { 60.0 / minRRSec }
+}
+
 /// 250Hzの心電図(記録値)を少しずつ受け取り、R波検出 → RRIの補正 → RiR まで計算する。
 /// Python版 realtime/pipeline.py の RealtimeECG と同じ手順。
 public final class RealtimeECG {
     public let fs: Int
     let win: Int                 // 波形を保持する長さ(10秒)
     let lookahead: Int           // R波の確定を遅らせる長さ(0.6秒)
-    let minDistance: Int         // ピーク同士の最小間隔
+    /// R波の検出の設定。途中で変えると、その後に確定するR波から効く。
+    public var detectSettings: DetectSettings
+    var minDistance: Int { Int(Double(fs) * detectSettings.minRRSec) }   // ピーク同士の最小間隔
     let tailBeats: Int
     var m = [Double]()           // 直近 win の5点移動平均後の波形
     var maHist = [Double](repeating: 0, count: 4)
@@ -22,16 +64,18 @@ public final class RealtimeECG {
     public let rir: RealtimeRiR
     public private(set) var beats = [BeatResult]()
     public private(set) var droppedClip = 0
+    public private(set) var droppedSmall = 0     // 小さすぎて捨てた山(ampGate)
+    var lastGated = -1_000_000_000
     public private(set) var gaps = 0
     public private(set) var lostSamples = 0
 
     public init(fs: Int = 250, hr0: Double = 60.0, validSpan: Double = 120.0, intSpan: Double = 180.0,
                 sumrirSpan: Double = 120.0, winSec: Double = 10.0, lookaheadSec: Double = 0.6,
-                tailBeats: Int = 300) {
+                tailBeats: Int = 300, detect: DetectSettings = DetectSettings()) {
         self.fs = fs
         self.win = Int(winSec * Double(fs))
         self.lookahead = Int(lookaheadSec * Double(fs))
-        self.minDistance = Int(Double(fs) * 60.0 / RiRConst.maxHR)
+        self.detectSettings = detect
         self.tailBeats = tailBeats
         self.rir = RealtimeRiR(hr0: hr0, validSpan: validSpan, intSpan: intSpan, sumrirSpan: sumrirSpan)
     }
@@ -75,6 +119,7 @@ public final class RealtimeECG {
         fOff = n
         maHist = [Double](repeating: maHist[3], count: 4)
         lastConf = -1_000_000_000
+        lastGated = -1_000_000_000
         cand = []; kept = []; amp = [:]
         lostSamples += missing
     }
@@ -85,13 +130,30 @@ public final class RealtimeECG {
         let med = median(f)
         var mad = median(f.map { abs($0 - med) })
         if mad == 0 { mad = 1.0 }
-        let pk = findPeaks(f, distance: minDistance, prominence: mad * 4.0)
+        let ds = detectSettings
+        let sig: [Double]
+        switch ds.polarity {
+        case .up: sig = f
+        case .down: sig = f.map { -$0 }
+        case .both: sig = f.map { abs($0 - med) }
+        }
+        let dist = minDistance
+        let pk = findPeaks(sig, distance: dist, prominence: mad * ds.threshold)
         let mask = BeatCleaning.clipDropoutMask(adc, margin: Int((0.15 * Double(fs)).rounded(.toNearestOrEven)))
         var new = false
         for p in pk {
             let g = p + fOff
             if g > n - 1 - lookahead { continue }
-            if g - lastConf < minDistance { continue }
+            if g - lastConf < dist { continue }
+            if ds.ampGate > 0 {
+                // 直近のR波より小さすぎる山(T波・U波など)は、R波として数えない。
+                // 基準は直近8個の山のうち大きい方の半分の中央値(途中で設定を入れても、混じったT波に引きずられない)
+                let ref = cand.suffix(8).compactMap { amp[$0] }.sorted()
+                if ref.count >= 4 && abs(f[p]) < ds.ampGate * median(Array(ref[(ref.count / 2)...])) {
+                    if g > lastGated { lastGated = g; droppedSmall += 1 }
+                    continue
+                }
+            }
             lastConf = g
             if mask[p] {
                 droppedClip += 1
@@ -110,7 +172,8 @@ public final class RealtimeECG {
         if n0 < 6 {
             kept = cand
         } else {
-            kept = BeatCleaning.sanitizeCausal(cand, amp: amp, fs: fs, maxRemoved: max(1, Int(Double(n0) * 0.12)))
+            kept = BeatCleaning.sanitizeCausal(cand, amp: amp, fs: fs, maxRemoved: max(1, Int(Double(n0) * 0.12)),
+                                               minRRSec: detectSettings.minRRSec)
         }
         let k = kept
         if k.count < 2 { return }

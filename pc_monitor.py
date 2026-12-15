@@ -7,6 +7,14 @@ PCでは解析しない。iPhoneが計算した値をそのまま描く(心電�
     「全部」で心電図をクリックするとその台だけを大きく出し、もう一度クリックすると「全部」に戻る。
     下の行の名前をクリックしても、その台に切り替わる。
 
+R波の検出の設定(T波・U波をR波と数えてしまうとき):
+    1台を選ぶと、ウィンドウの下の端に設定が出る。[−] [+] などを押すと、その心電計のiPhoneに指示が届き、
+    その後に見つかるR波から効く(心電図の▼で確かめる)。iPhoneの接続タブの「R波の検出」と同じ設定。
+        最短      R波どうしの最短の間隔。T波を拾うときは 360〜400 ms に上げる(数えられる最大の心拍数が下がる)
+        小さい波  直近のR波のこの割合より小さい山を捨てる。T波を拾うときは 50〜60% に
+        しきい値  上げると小さな山を拾いにくくなる
+        向き      R波が下向きに見えるときは「下」に
+
 使い方:
     pip install websockets zeroconf matplotlib cryptography
     python pc_monitor.py            (表示する時間を変えるとき: python pc_monitor.py --minutes 30 --ecg-seconds 10)
@@ -27,7 +35,10 @@ iPhoneは1秒に1回、JSONの文字メッセージを1つ送る。
     waveStart wave の先頭のサンプルの通し番号(測定開始から数える)
     wave      前回の後に届いた心電図(記録値そのまま)。つながった直後は直近10秒ぶん
     peaks     直近3秒に見つかったR波のサンプルの通し番号
-古いiPhoneアプリからは fs / waveStart / wave / peaks が届かない。そのときは心電図の欄に、その旨を出す。
+    detect    R波の検出の設定 {minRR(ミリ秒), threshold, polarity(up/down/both), ampGate(0〜0.9), default, dropped}
+PCからは、R波の検出の設定を変える指示を送る(1台を選んで、下の端のボタンを押したとき)。
+    {"cmd": "detect", "device": 心電計の製造番号, "detect": {変える項目だけ。"reset": true で既定に戻す}}
+古いiPhoneアプリからは fs / waveStart / wave / peaks / detect が届かない。そのときは心電図の欄や下の端に、その旨を出す。
 """
 import argparse
 import asyncio
@@ -47,6 +58,7 @@ WAVE_KEEP = 15.0      # 心電図を手元に持つ長さ[秒]
 ECG_DELAY = 1.3       # 心電図を何秒遅れで流すか。iPhoneは1秒ごとにまとめて送るので、少し遅らせて途切れなく流す
 FAST_MS = 200         # 心電図を動かす間隔[ミリ秒]
 FULL_EVERY = 5        # この回数に1回、ウィンドウ全体を描き直す(=1秒に1回)
+POLARITY = {"up": "上", "down": "下", "both": "上下とも"}
 
 
 def unit_color(i):
@@ -68,6 +80,8 @@ class Phone:
         self.wave_end = None     # wave の最後のサンプルの次の通し番号(まだ届いていなければ None)
         self.wave_time = 0.0     # wave_end のサンプルが届いた時刻
         self.peaks = collections.deque(maxlen=200)
+        self.sent_detect = None  # PCから送ったR波の検出の設定(iPhoneの返事が届くまで、これを出す)
+        self.sent_time = 0.0
 
     def add_wave(self, start, samples, fs):
         """心電図のかたまりを足す。つながり直しで重なった分は捨て、続かないときは持ち直す。"""
@@ -112,7 +126,48 @@ class Monitor:
 
     def __init__(self):
         self.phones = {}
+        self.conns = {}          # (iPhone名, 心電計) → (WebSocket, そのイベントループ)。PCからの指示を送るのに使う
         self.lock = threading.Lock()
+
+    def attach(self, key, ws, loop):
+        with self.lock:
+            self.conns[key] = (ws, loop)
+
+    def detect_of(self, i):
+        """i台目のR波の検出の設定。送ったばかりならその値、届いていなければ None。"""
+        with self.lock:
+            ps = list(self.phones.values())
+            if i >= len(ps):
+                return None
+            p = ps[i]
+            if p.sent_detect is not None and time.time() - p.sent_time < 3:
+                return dict(p.sent_detect)
+            d = p.last.get("detect")
+            return dict(d) if isinstance(d, dict) else None
+
+    def send_detect(self, i, change):
+        """i台目の心電計のiPhoneへ、R波の検出の設定を変える指示を送る。送れたら True。"""
+        import asyncio as aio
+        with self.lock:
+            keys = list(self.phones.keys())
+            if i >= len(keys):
+                return False
+            key = keys[i]
+            p = self.phones[key]
+            conn = self.conns.get(key)
+            if conn is None or not p.connected or not key[1]:
+                return False
+            cur = p.sent_detect if (p.sent_detect is not None and time.time() - p.sent_time < 3) else p.last.get("detect")
+            if isinstance(cur, dict):
+                if change.get("reset"):
+                    p.sent_detect = dict(minRR=261.0, threshold=4.0, polarity="up", ampGate=0.0, default=True, dropped=0)
+                else:
+                    p.sent_detect = {**cur, **change, "default": False}
+                p.sent_time = time.time()
+        ws, loop = conn
+        text = json.dumps({"cmd": "detect", "device": key[1], "detect": change})
+        aio.run_coroutine_threadsafe(ws.send(text), loop)
+        return True
 
     def on_message(self, text):
         msg = json.loads(text)
@@ -160,10 +215,14 @@ async def serve(monitor, port, ready=None):
 
     async def handler(ws):
         keys = set()   # この接続で届いた (iPhone名, 心電計)。1つの接続に複数の心電計が載る
+        loop = asyncio.get_running_loop()
         try:
             async for text in ws:
                 if isinstance(text, str):
-                    keys.add(monitor.on_message(text))
+                    key = monitor.on_message(text)
+                    if key not in keys:
+                        monitor.attach(key, ws, loop)
+                    keys.add(key)
         except websockets.ConnectionClosed:
             pass
         finally:
@@ -193,6 +252,20 @@ async def serve(monitor, port, ready=None):
 def short_name(name):
     """切り替えボタンに出す短い名前。製造番号があればそれを出す。"""
     return name.split(" / ", 1)[1] if " / " in name else name
+
+
+def detect_summary(d):
+    """R波の検出の設定を短く書く(既定と違う項目だけ)。"""
+    out = []
+    if abs(float(d.get("minRR", 261)) - 261) >= 1:
+        out.append(f"最短{float(d['minRR']):.0f}ms")
+    if float(d.get("ampGate", 0)) > 0:
+        out.append(f"小{float(d['ampGate']) * 100:.0f}%")
+    if abs(float(d.get("threshold", 4)) - 4) > 1e-9:
+        out.append(f"しきい{float(d['threshold']):.1f}")
+    if d.get("polarity", "up") != "up":
+        out.append("向き" + POLARITY.get(d["polarity"], d["polarity"]))
+    return "・".join(out) or "既定"
 
 
 def clean_ecg(x, fs):
@@ -228,6 +301,7 @@ class Display:
         self.bgs = []            # 心電図の欄の、線を除いた背景(心電図だけを描き直すのに使う)
         self.tabs = []           # [(文字, mode)]
         self.rows = []           # [(名前の欄の軸, 何台目)]。心電図の左の名前は -1-何台目
+        self.ctrls = []          # 下の端のR波の検出の設定のボタン [(文字, 押したときの変更)]
         self.heads = {}          # 何台目 → いま右端に出しているサンプルの通し番号
         self.ylims = {}
         self.last_fast = time.time()
@@ -257,6 +331,13 @@ class Display:
             self.set_mode((self.mode - 1) % (self.count + 1))
 
     def on_click(self, ev):
+        for t, change in self.ctrls:
+            if t.contains(ev)[0]:
+                if self.mode > 0 and self.monitor.send_detect(self.mode - 1, change):
+                    self.full()
+                    self.fig.canvas.draw()
+                    self.fast()
+                return
         for t, mode in self.tabs:
             if t.contains(ev)[0]:
                 self.set_mode(mode)
@@ -324,7 +405,7 @@ class Display:
         self.count = len(phones)
         self.mode = min(self.mode, self.count)
         fig.clf()
-        self.lanes, self.tabs, self.rows = [], [], []
+        self.lanes, self.tabs, self.rows, self.ctrls = [], [], [], []
         if not phones:
             fig.text(0.5, 0.55, "iPhoneからの接続を待っています", ha="center", va="center", fontsize=16)
             fig.text(0.5, 0.40, "確認コード " + relay_tls.code(), ha="center", va="center", fontsize=20)
@@ -361,9 +442,13 @@ class Display:
                 x += t.get_window_extent(renderer).width / fig.bbox.width + 0.01
             except Exception:
                 x += 0.012 + 0.012 * (len(label) + 2)
-        # 操作の説明は下の端に(ボタンと重ならないように)
-        fig.text(0.02, 0.16 / H, "切り替え: 上のボタン / 心電図か左の名前をクリック / キー 0=全部 1〜9=各台 ←→",
-                 fontsize=9, color=gray, va="center", ha="left")
+        # 下の端: 1台を選んでいればR波の検出の設定、全部のときは操作の説明(ボタンと重ならないように)
+        if self.mode > 0:
+            self.detect_controls(phones[self.mode - 1], self.mode - 1, 0.16 / H, renderer)
+        else:
+            fig.text(0.02, 0.16 / H, "切り替え: 上のボタン / 心電図か左の名前をクリック / キー 0=全部 1〜9=各台 ←→"
+                     "  (1台を選ぶと、ここでR波の検出の設定を変えられます)",
+                     fontsize=9, color=gray, va="center", ha="left")
 
         # 心電図
         show = list(range(n)) if self.mode == 0 else [self.mode - 1]
@@ -392,6 +477,9 @@ class Display:
                      ("--" if hr is None else f"{hr:.0f} bpm", 16, "red" if connected else gray, False)]
             if " / " in name:
                 items.append((name.split(" / ", 1)[0], 9, gray, False))
+            d = last.get("detect")
+            if isinstance(d, dict) and not d.get("default", True):
+                items.append(("R波 " + detect_summary(d), 9, "darkorange", False))
             if not connected:
                 items.append(("切断", 10, gray, False))
             self.stack(ax_l, items)
@@ -447,6 +535,54 @@ class Display:
             if not connected:
                 items.append(("切断", 11, gray, False))
             self.stack(ax_t, items, highlight=self.mode == row + 1)
+
+    # ---- R波の検出の設定(1台を選んでいるとき、下の端) ----
+    def detect_controls(self, phone, i, y, renderer):
+        fig = self.fig
+        name, beats, last, connected = phone
+        d = self.monitor.detect_of(i)
+        x = 0.02
+
+        def put(text, change=None, color="black", bold=False):
+            nonlocal x
+            if change is None:
+                t = fig.text(x, y, text, fontsize=10, va="center", ha="left", color=color,
+                             fontweight="bold" if bold else "normal")
+            else:
+                t = fig.text(x, y, text, fontsize=10, va="center", ha="left", color="black",
+                             bbox=dict(boxstyle="round,pad=0.25", fc="#eef3ff", ec="#5b7bd5", lw=1))
+                self.ctrls.append((t, change))
+            try:
+                x += t.get_window_extent(renderer).width / fig.bbox.width + (0.012 if change else 0.006)
+            except Exception:
+                x += 0.012 * (len(text) + 1)
+
+        put(f"R波の検出({i + 1} {short_name(name)}):", color=unit_color(i), bold=True)
+        if d is None:
+            put("iPhoneアプリを新しくすると、ここで変えられます(T波をR波と数えるとき用)", color="gray")
+            return
+        if not connected:
+            put("iPhoneとつながっていないため変えられません", color="gray")
+            return
+        rr = float(d.get("minRR", 261))
+        gate = float(d.get("ampGate", 0))
+        thr = float(d.get("threshold", 4))
+        pol = str(d.get("polarity", "up"))
+        put(f"最短 {rr:.0f} ms")
+        put("−", {"minRR": max(200.0, rr - 20)})
+        put("+", {"minRR": min(600.0, rr + 20)})
+        put("小さい波 " + ("切" if gate <= 0 else f"{gate * 100:.0f}%未満"))
+        put("−", {"ampGate": max(0.0, round(gate - 0.1, 1))})
+        put("+", {"ampGate": min(0.9, round(gate + 0.1, 1))})
+        put(f"しきい値 {thr:.1f}")
+        put("−", {"threshold": max(1.5, thr - 0.5)})
+        put("+", {"threshold": min(15.0, thr + 0.5)})
+        nxt = {"up": "down", "down": "both", "both": "up"}.get(pol, "up")
+        put("向き " + POLARITY.get(pol, pol))
+        put("切替", {"polarity": nxt})
+        put("既定に戻す", {"reset": True})
+        if gate > 0:
+            put(f"除いた山 {int(d.get('dropped', 0))}", color="gray")
 
     # ---- 心電図の欄だけを描き直す ----
     def on_draw(self, ev):

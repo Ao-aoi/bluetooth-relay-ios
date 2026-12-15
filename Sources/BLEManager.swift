@@ -76,6 +76,7 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         self.placeholder = AnalysisModel(tag: nil, mirror: nil)
         super.init()
         mirror.onOpen = { [weak self] in self?.devices.forEach { $0.analysis.mirrorOpened() } }
+        mirror.onCommand = { [weak self] m in self?.handle(m) }
         central = CBCentralManager(delegate: self, queue: .main,
                                    options: [CBCentralManagerOptionRestoreIdentifierKey: "bluetooth-relay"])
     }
@@ -85,6 +86,15 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     var allModels: [AnalysisModel] { devices.isEmpty ? [placeholder] : devices.map { $0.analysis } }
 
     // MARK: 操作
+
+    /// PCからの指示。いまは R波の検出の設定だけ。device が同じ心電計に効かせる。
+    private func handle(_ m: [String: Any]) {
+        guard m["cmd"] as? String == "detect", let id = m["device"] as? String,
+              let d = m["detect"] as? [String: Any] else { return }
+        for dev in devices where dev.analysis.deviceID == id {
+            dev.analysis.setDetect(DetectStore.merge(dev.analysis.detect, d))
+        }
+    }
 
     func startScan() {
         guard central.state == .poweredOn else { return }
