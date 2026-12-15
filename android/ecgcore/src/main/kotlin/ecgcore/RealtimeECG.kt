@@ -8,17 +8,48 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
+ * R波の検出の設定。T波やU波をR波と取り違えるときに、見ながら変えられる。
+ * 既定値は、設定が無かったころの検出と同じ結果になる値。iPhone版 DetectSettings の書き写し。
+ */
+data class DetectSettings(
+    /** R波どうしの最短の間隔[秒]。これより近い山は数えない。既定は心拍数230bpm相当(約0.26秒)。 */
+    val minRRSec: Double = DEFAULT_MIN_RR_SEC,
+    /** しきい値。前処理後の波形のばらつき(中央絶対偏差)の何倍突き出た山をR波の候補にするか。 */
+    val threshold: Double = 4.0,
+    val polarity: Polarity = Polarity.UP,
+    /** 直近のR波の振幅(中央値)に対して、これより小さい山は捨てる割合。0なら使わない。 */
+    val ampGate: Double = 0.0,
+) {
+    /** R波の向き。電極の付け方でR波が下向きになることがある。 */
+    enum class Polarity(val key: String) { UP("up"), DOWN("down"), BOTH("both") }
+
+    /** 変えられる範囲に収める(PCから届いた値にも使う)。 */
+    fun clamped() = DetectSettings(
+        minRRSec.coerceIn(0.2, 0.6), threshold.coerceIn(1.5, 15.0), polarity, ampGate.coerceIn(0.0, 0.9),
+    )
+
+    val isDefault: Boolean get() = this == DetectSettings()
+    /** この間隔で数えられる最大の心拍数[bpm] */
+    val maxHR: Double get() = 60.0 / minRRSec
+
+    companion object {
+        val DEFAULT_MIN_RR_SEC = 60.0 / RiRConst.MAX_HR
+    }
+}
+
+/**
  * 250Hzの心電図(記録値)を少しずつ受け取り、R波検出 → RRIの補正 → RiR まで計算する。
  * iPhone版 RealtimeECG.swift(元は Python版 realtime/pipeline.py)の書き写し。
  */
 class RealtimeECG(
     val fs: Int = 250, hr0: Double = 60.0, validSpan: Double = 120.0, intSpan: Double = 180.0,
     sumrirSpan: Double = 120.0, winSec: Double = 10.0, lookaheadSec: Double = 0.6,
-    private val tailBeats: Int = 300,
+    private val tailBeats: Int = 300, detect: DetectSettings = DetectSettings(),
 ) {
+    /** R波の検出の設定。途中で変えると、その後に確定するR波から効く。 */
+    @Volatile var detectSettings: DetectSettings = detect
     private val win = (winSec * fs).toInt()
     private val lookahead = (lookaheadSec * fs).toInt()
-    private val minDistance = (fs * 60.0 / RiRConst.MAX_HR).toInt()
     private var m = DoubleArray(0)
     private var maHist = DoubleArray(4)
     /** これまでに受け取ったサンプル数 */
@@ -42,6 +73,10 @@ class RealtimeECG(
     val beats = ArrayList<BeatResult>()
     var droppedClip = 0
         private set
+    /** 小さすぎて捨てた山(ampGate) */
+    var droppedSmall = 0
+        private set
+    private var lastGated = -1_000_000_000
     var gaps = 0
         private set
     var lostSamples = 0
@@ -90,6 +125,7 @@ class RealtimeECG(
         fOff = n
         maHist = DoubleArray(4) { maHist[3] }
         lastConf = -1_000_000_000
+        lastGated = -1_000_000_000
         cand.clear(); kept = emptyList(); amp.clear()
         lostSamples += missing
     }
@@ -99,13 +135,29 @@ class RealtimeECG(
         val med = median(f)
         var mad = median(DoubleArray(f.size) { abs(f[it] - med) })
         if (mad == 0.0) mad = 1.0
-        val pk = findPeaks(f, minDistance, mad * 4.0)
+        val ds = detectSettings
+        val sig = when (ds.polarity) {
+            DetectSettings.Polarity.UP -> f
+            DetectSettings.Polarity.DOWN -> DoubleArray(f.size) { -f[it] }
+            DetectSettings.Polarity.BOTH -> DoubleArray(f.size) { abs(f[it] - med) }
+        }
+        val dist = (fs * ds.minRRSec).toInt()
+        val pk = findPeaks(sig, dist, mad * ds.threshold)
         val mask = BeatCleaning.clipDropoutMask(adc, round(0.15 * fs).toInt())
         var new = false
         for (p in pk) {
             val g = p + fOff
             if (g > n - 1 - lookahead) continue
-            if (g - lastConf < minDistance) continue
+            if (g - lastConf < dist) continue
+            if (ds.ampGate > 0) {
+                // 直近のR波より小さすぎる山(T波・U波など)は、R波として数えない。
+                // 基準は直近8個の山のうち大きい方の半分の中央値
+                val ref = cand.takeLast(8).mapNotNull { amp[it] }.sorted()
+                if (ref.size >= 4 && abs(f[p]) < ds.ampGate * median(ref.subList(ref.size / 2, ref.size).toDoubleArray())) {
+                    if (g > lastGated) { lastGated = g; droppedSmall++ }
+                    continue
+                }
+            }
             lastConf = g
             if (mask[p]) { droppedClip++; continue }
             cand.add(g)
@@ -118,7 +170,7 @@ class RealtimeECG(
     private fun afterNewPeak() {
         val n0 = cand.size
         kept = if (n0 < 6) ArrayList(cand)
-        else BeatCleaning.sanitizeCausal(cand, amp, fs, maxOf(1, (n0 * 0.12).toInt()))
+        else BeatCleaning.sanitizeCausal(cand, amp, fs, maxOf(1, (n0 * 0.12).toInt()), minRRSec = detectSettings.minRRSec)
         val k = kept
         if (k.size < 2) return
         val lo = maxOf(0, k.size - tailBeats - 1)

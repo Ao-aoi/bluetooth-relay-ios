@@ -19,10 +19,10 @@ import java.io.File
 import java.util.UUID
 
 /** 接続している(つなぎたい)心電計1台ぶん。 */
-class DeviceConn(val address: String, var name: String, settings: AnalysisSettings, folder: File) {
+class DeviceConn(val address: String, var name: String, settings: AnalysisSettings, folder: File, prefs: Prefs) {
     /** 記録ファイル名に入れる文字列。心電計の名前は全台同じなので、機器のアドレスから作る。 */
     val tag = "kk" + address.replace(":", "").takeLast(8)
-    var analysis = DeviceAnalysis(settings, folder, tag)
+    var analysis = DeviceAnalysis(settings, folder, tag, prefs)
     var gatt: BluetoothGatt? = null
     var serial = ""
     var status = "接続中..."
@@ -52,6 +52,7 @@ class BleHub(
     private val ctx: Context,
     private val handler: Handler,
     private val folder: File,
+    private val prefs: Prefs,
     private val settings: () -> AnalysisSettings,
     private val onPacket: (DeviceConn, Int, ByteArray) -> Unit,
     private val onChanged: () -> Unit,
@@ -141,7 +142,7 @@ class BleHub(
     }
 
     private fun add(address: String, name: String, auto: Boolean) {
-        val d = device(address) ?: DeviceConn(address, name, settings(), folder).also {
+        val d = device(address) ?: DeviceConn(address, name, settings(), folder, prefs).also {
             it.analysis.deviceID = it.key
             devices.add(it)
         }
@@ -167,7 +168,7 @@ class BleHub(
     fun resetAnalysis() {
         for (d in devices) {
             d.analysis.close()
-            d.analysis = DeviceAnalysis(settings(), folder, d.tag).also { it.deviceID = d.key }
+            d.analysis = DeviceAnalysis(settings(), folder, d.tag, prefs).also { it.deviceID = d.key }
         }
         onChanged()
     }

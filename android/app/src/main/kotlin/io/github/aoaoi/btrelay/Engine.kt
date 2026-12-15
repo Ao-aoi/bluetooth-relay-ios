@@ -3,6 +3,8 @@ package io.github.aoaoi.btrelay
 import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
+import ecgcore.DetectSettings
+import org.json.JSONObject
 import java.io.File
 
 /** 画面に出す1台ぶん(作業スレッドで作って、画面スレッドに渡す)。 */
@@ -10,7 +12,7 @@ data class DevView(
     val address: String, val label: String, val serial: String, val status: String, val connected: Boolean,
     val hr: Double?, val rir: Double?, val validSec: Double, val validSpan: Double, val quality: Int?,
     val state: String, val lost: Int, val ecgCount: Int, val wave: FloatArray, val peaks: IntArray,
-    val recording: String?,
+    val recording: String?, val detect: DetectSettings, val droppedSmall: Int,
 )
 
 data class LinkView(
@@ -58,9 +60,9 @@ object Engine {
         val changed: () -> Unit = { dirty = true }
         wifi = WifiBinder(app, changed)
         relay = RelayLink(handler, prefs, wifi, changed)
-        mirror = MirrorLink(handler, prefs, wifi, changed) { ble.devices.forEach { it.analysis.mirrorOpened() } }
+        mirror = MirrorLink(handler, prefs, wifi, changed, { ble.devices.forEach { it.analysis.mirrorOpened() } }, ::onCommand)
         finder = PcFinder(app, handler, changed)
-        ble = BleHub(app, handler, recordFolder, { settings }, ::onPacket, changed) { prefs.savedDevices = it }
+        ble = BleHub(app, handler, recordFolder, prefs, { settings }, ::onPacket, changed) { prefs.savedDevices = it }
         handler.post(publisher)
     }
 
@@ -96,7 +98,25 @@ object Engine {
         if (kind == 0x01) dirty = true
     }
 
+    /** PCからの指示。いまは R波の検出の設定だけ。device が同じ心電計に効かせる。 */
+    private fun onCommand(m: JSONObject) {
+        if (m.optString("cmd") != "detect") return
+        val id = m.optString("device").takeIf { it.isNotEmpty() } ?: return
+        val d = m.optJSONObject("detect") ?: return
+        for (dev in ble.devices) if (dev.analysis.deviceID == id) changeDetect(dev, DetectJson.merge(dev.analysis.detect, d))
+    }
+
+    private fun changeDetect(dev: DeviceConn, d: DetectSettings) {
+        if (!dev.analysis.setDetect(d)) return
+        if (mirror.connected) mirror.send(dev.analysis.mirrorMessage(prefs.deviceLabel))
+        dirty = true
+    }
+
     // ---- 画面からの操作(作業スレッドに渡す) ----
+    /** R波の検出の設定を変える(その心電計だけ。変えた後に見つかるR波から効く)。 */
+    fun setDetect(address: String, edit: (DetectSettings) -> DetectSettings) = handler.post {
+        ble.device(address)?.let { changeDetect(it, edit(it.analysis.detect)) }
+    }
     fun startScan() = handler.post { ble.startScan() }
     fun stopScan() = handler.post { ble.stopScan() }
     fun connect(address: String) = handler.post { ble.connect(address) }
@@ -140,7 +160,8 @@ object Engine {
                         val a = d.analysis
                         val (w, pk) = a.waveForScreen()
                         DevView(d.address, d.label, d.serial, d.status, d.connected, a.heartRate, a.rir, a.validSec,
-                            a.validSpan, a.quality, a.state, a.lostPackets, d.counts[1], w, pk, a.recorder.file?.name)
+                            a.validSpan, a.quality, a.state, a.lostPackets, d.counts[1], w, pk, a.recorder.file?.name,
+                            a.detect, a.droppedSmall)
                     },
                     relay = linkView(relay, relay.bufferedCount, relay.sentCount),
                     mirror = linkView(mirror),

@@ -25,7 +25,9 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import ecgcore.DetectSettings
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * 画面(iPhone版の「接続」「設定」タブに当たるもの)。3つのタブ: 心電計 / PC / 設定。
@@ -59,7 +61,13 @@ class MainActivity : Activity() {
 
     private class Card(
         val root: LinearLayout, val title: TextView, val status: TextView, val values: TextView,
-        val detail: TextView, val wave: WaveView,
+        val detail: TextView, val wave: WaveView, val detect: DetectViews,
+    )
+
+    /** R波の検出の設定(カードの中で開いたり閉じたりする)。 */
+    private class DetectViews(
+        val header: Button, val body: LinearLayout, val minRR: TextView, val gate: TextView,
+        val threshold: TextView, val polarity: List<Button>, val reset: Button,
     )
 
     private val dp get() = resources.displayMetrics.density
@@ -360,8 +368,70 @@ class MainActivity : Activity() {
         root.addView(title); root.addView(status); root.addView(values)
         root.addView(wave, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(90)))
         root.addView(detail)
+        val dv = makeDetect(address)
+        root.addView(dv.header); root.addView(dv.body)
         root.addView(button("この心電計を切断") { Engine.disconnect(address) }.apply { gravity = Gravity.CENTER })
-        return Card(root, title, status, values, detail, wave)
+        return Card(root, title, status, values, detail, wave, dv)
+    }
+
+    private fun step(v: Double, by: Double, lo: Double, hi: Double, digits: Int = 1): Double {
+        val k = Math.pow(10.0, digits.toDouble())
+        return (((v + by) * k).roundToInt() / k).coerceIn(lo, hi)
+    }
+
+    /** 「−」「+」で値を変える1行(真ん中に今の値と説明) */
+    private fun stepper(label: TextView, minus: () -> Unit, plus: () -> Unit): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(button("−", minus), LinearLayout.LayoutParams(px(52), ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(label, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(button("+", plus), LinearLayout.LayoutParams(px(52), ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+
+    /** R波の検出の設定。上の心電図の▼を見ながら変えると、その後に見つかるR波から効く(この心電計だけ)。PCの画面からも変えられる。 */
+    private fun makeDetect(address: String): DetectViews {
+        val body = column().apply { visibility = View.GONE; setPadding(px(4), 0, px(4), px(4)) }
+        val header = button("R波の検出") {}
+        header.setOnClickListener { body.visibility = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE; detectOpen[address] = body.visibility == View.VISIBLE }
+        if (detectOpen[address] == true) body.visibility = View.VISIBLE
+        fun set(edit: (DetectSettings) -> DetectSettings) = Engine.setDetect(address, edit)
+        body.addView(text("赤い点がT波・U波(R波の後のなだらかな山)に付くときに変えます。変えたらすぐ効きます。", 12f))
+        val minRR = text("", 14f)
+        body.addView(stepper(minRR,
+            { set { it.copy(minRRSec = step(it.minRRSec, -0.02, 0.2, 0.6, 2)) } },
+            { set { it.copy(minRRSec = step(it.minRRSec, 0.02, 0.2, 0.6, 2)) } }))
+        val gate = text("", 14f)
+        body.addView(stepper(gate,
+            { set { it.copy(ampGate = step(it.ampGate, -0.1, 0.0, 0.9)) } },
+            { set { it.copy(ampGate = step(it.ampGate, 0.1, 0.0, 0.9)) } }))
+        val th = text("", 14f)
+        body.addView(stepper(th,
+            { set { it.copy(threshold = step(it.threshold, -0.5, 1.5, 15.0)) } },
+            { set { it.copy(threshold = step(it.threshold, 0.5, 1.5, 15.0)) } }))
+        body.addView(text("R波の向き(R波が下向きに見えるときは「下」に)", 12f))
+        val names = listOf("上", "下", "上下とも")
+        val pol = DetectSettings.Polarity.values().mapIndexed { i, p -> button(names[i]) { set { it.copy(polarity = p) } } }
+        body.addView(row(*pol.toTypedArray()))
+        val reset = button("既定に戻す") { set { DetectSettings() } }
+        body.addView(reset)
+        return DetectViews(header, body, minRR, gate, th, pol, reset)
+    }
+
+    private val detectOpen = HashMap<String, Boolean>()
+
+    private fun fillDetect(v: DetectViews, d: DetectSettings, dropped: Int) {
+        val open = v.body.visibility == View.VISIBLE
+        v.header.text = "R波の検出: " + (if (d.isDefault) "既定" else "調整中") + if (open) "  ▲" else "  ▼"
+        v.minRR.text = "R波の最短間隔 ${(d.minRRSec * 1000).roundToInt()} ms\n" +
+            "数えられる心拍数は ${d.maxHR.toInt()} bpm まで。T波を拾うときは 360〜400 ms に"
+        v.gate.text = if (d.ampGate == 0.0) "小さい波を除く: 切\nT波を拾うときは 50〜60% に"
+            else "小さい波を除く: R波の ${(d.ampGate * 100).roundToInt()}% 未満\n除いた山 $dropped"
+        v.threshold.text = "しきい値 ${fmt(d.threshold, 1)}\n上げると小さな山を拾いにくくなる(上げすぎるとR波も落とす)"
+        for ((i, b) in v.polarity.withIndex()) {
+            val on = DetectSettings.Polarity.values()[i] == d.polarity
+            b.text = (if (on) "● " else "") + listOf("上", "下", "上下とも")[i]
+        }
+        v.reset.isEnabled = !d.isDefault
     }
 
     private fun fill(c: Card, d: DevView) {
@@ -374,5 +444,6 @@ class MainActivity : Activity() {
         c.detail.text = "信号品質 $q ・ 状態 ${d.state} ・ 心電図の欠落パケット ${d.lost} ・ 受信 ${d.ecgCount}" +
             (d.recording?.let { "\n記録: $it" } ?: "")
         c.wave.set(d.wave, d.peaks)
+        fillDetect(c.detect, d.detect, d.droppedSmall)
     }
 }

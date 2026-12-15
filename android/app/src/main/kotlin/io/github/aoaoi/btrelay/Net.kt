@@ -8,6 +8,7 @@ import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Handler
+import org.json.JSONObject
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -239,9 +240,16 @@ class RelayLink(handler: Handler, prefs: Prefs, wifi: WifiBinder, onChanged: () 
 }
 
 /** 解析結果の表示(pc_monitor.py、ポート9751)。1秒に1回、心電計ごとにJSONを1つ送る。 */
-class MirrorLink(handler: Handler, prefs: Prefs, wifi: WifiBinder, onChanged: () -> Unit, private val onOpen: () -> Unit) :
-    WsLink(9751, handler, prefs, wifi, onChanged) {
+class MirrorLink(
+    handler: Handler, prefs: Prefs, wifi: WifiBinder, onChanged: () -> Unit, private val onOpen: () -> Unit,
+    private val onCommand: (JSONObject) -> Unit,
+) : WsLink(9751, handler, prefs, wifi, onChanged) {
     override fun opened(w: WebSocket) = onOpen()
+    /** PCからの指示(暗号化され、確認コードで照合したPCからだけ届く)。{"cmd": "detect", "device": 製造番号, "detect": {...}} の形。 */
+    override fun message(text: String) {
+        val o = try { JSONObject(text) } catch (_: Exception) { return }
+        onCommand(o)
+    }
     fun send(text: String) { if (connected) ws?.send(text) }
 }
 

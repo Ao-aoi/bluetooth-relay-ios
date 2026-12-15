@@ -2,6 +2,8 @@ package io.github.aoaoi.btrelay
 
 import android.content.Context
 import android.content.SharedPreferences
+import ecgcore.DetectSettings
+import org.json.JSONObject
 import android.os.Build
 import android.provider.Settings
 
@@ -16,6 +18,19 @@ data class AnalysisSettings(
 /** アプリの設定と、覚えておくもの(前回の心電計・PC・信頼したPCの証明書)。 */
 class Prefs(private val ctx: Context) {
     private val p: SharedPreferences = ctx.getSharedPreferences("btrelay", Context.MODE_PRIVATE)
+
+    /** R波の検出の設定を、心電計(製造番号)ごとに覚える(iPhone版 DetectStore と同じ)。既定値なら覚えない。 */
+    fun loadDetect(id: String): DetectSettings? {
+        if (id.isEmpty()) return null
+        val s = p.getString("detect.$id", null) ?: return null
+        return try { DetectJson.merge(DetectSettings(), JSONObject(s)) } catch (_: Exception) { null }
+    }
+
+    fun saveDetect(d: DetectSettings, id: String) {
+        if (id.isEmpty()) return
+        if (d.isDefault) p.edit().remove("detect.$id").apply()
+        else p.edit().putString("detect.$id", DetectJson.of(d, 0).toString()).apply()
+    }
 
     var analysis: AnalysisSettings
         get() = AnalysisSettings(
@@ -71,4 +86,27 @@ class Prefs(private val ctx: Context) {
         /** 確認コード: 指紋の先頭8文字を XXXX-XXXX にしたもの(PC側 relay_tls.code() と同じ)。 */
         fun code(fp: String) = fp.substring(0, 4) + "-" + fp.substring(4, 8)
     }
+}
+
+/** R波の検出の設定とJSON(PCとのやりとりと保存に使う。形は iPhone版 DetectStore と同じ)。 */
+object DetectJson {
+    /** PCから届いた設定(一部だけでもよい)を、今の設定に重ねる。 */
+    fun merge(cur: DetectSettings, m: JSONObject): DetectSettings {
+        var d = cur
+        if (m.optBoolean("reset", false)) d = DetectSettings()
+        fun num(k: String): Double? = if (m.has(k) && !m.isNull(k)) m.optDouble(k).takeIf { !it.isNaN() } else null
+        num("minRR")?.let { d = d.copy(minRRSec = it / 1000) }
+        num("threshold")?.let { d = d.copy(threshold = it) }
+        num("ampGate")?.let { d = d.copy(ampGate = it) }
+        DetectSettings.Polarity.values().firstOrNull { it.key == m.optString("polarity") }?.let { d = d.copy(polarity = it) }
+        return d.clamped()
+    }
+
+    fun of(d: DetectSettings, dropped: Int): JSONObject = JSONObject()
+        .put("minRR", Math.round(d.minRRSec * 1000).toDouble())
+        .put("threshold", d.threshold)
+        .put("polarity", d.polarity.key)
+        .put("ampGate", d.ampGate)
+        .put("default", d.isDefault)
+        .put("dropped", dropped)
 }

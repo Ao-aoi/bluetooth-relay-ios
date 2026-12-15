@@ -1,5 +1,6 @@
 package io.github.aoaoi.btrelay
 
+import ecgcore.DetectSettings
 import ecgcore.EcgPacket
 import ecgcore.EcgSession
 import ecgcore.GyroPacket
@@ -13,12 +14,41 @@ import java.io.File
  * 心電パケット5個(=1秒)ごとに画面用の値をまとめ、PCの pc_monitor へ解析結果を送る。
  * 「続きから」(開き直したときに前の記録を読み込む)は、Android版ではまだ作っていない。
  */
-class DeviceAnalysis(private val settings: AnalysisSettings, folder: File, tag: String) {
+class DeviceAnalysis(private val settings: AnalysisSettings, folder: File, tag: String, private val prefs: Prefs) {
     var session = make(settings)
         private set
     val recorder = Recorder(folder, tag)
-    /** PCへ送るときの心電計の識別子(製造番号。読めるまでは名前)。 */
+
+    /** R波の検出の設定(この心電計の分)。 */
+    var detect = DetectSettings(); private set
+    /** 「小さい波を除く」で捨てた山の数 */
+    val droppedSmall get() = session.ecg.droppedSmall
+
+    /**
+     * PCへ送るときの心電計の識別子(製造番号。読めるまでは名前)。
+     * 変わったら、その心電計で覚えているR波の検出の設定に切り替える(覚えていなければ今の設定を引き継ぐ)。
+     */
     var deviceID = ""
+        set(v) {
+            if (v == field) return
+            field = v
+            val d = prefs.loadDetect(v)
+            if (d != null) applyDetect(d) else if (!detect.isDefault) prefs.saveDetect(detect, v)
+        }
+
+    /** R波の検出の設定を変える。測定は続けたまま、この後に見つかるR波から効く(画面とPCの両方から呼ぶ)。変わったら true。 */
+    fun setDetect(d: DetectSettings): Boolean {
+        val c = d.clamped()
+        if (c == detect) return false
+        applyDetect(c)
+        prefs.saveDetect(c, deviceID)
+        return true
+    }
+
+    private fun applyDetect(d: DetectSettings) {
+        detect = d
+        session.ecg.detectSettings = d
+    }
 
     var heartRate: Double? = null; private set
     var rir: Double? = null; private set
@@ -106,6 +136,7 @@ class DeviceAnalysis(private val settings: AnalysisSettings, folder: File, tag: 
             .put("waveStart", waveStart)
             .put("wave", wave)
             .put("peaks", peaks)
+            .put("detect", DetectJson.of(detect, e.droppedSmall))
         mirrored = beats.size
         waveSent = e.n
         return o.toString()
