@@ -102,6 +102,34 @@ final class DetectSettingsTests: XCTestCase {
         XCTAssertGreaterThan(overlap(both.kept, r), 0.98)
     }
 
+    /// 数えなかった山には理由が付く。T波(R波の0.3秒後)が「間隔」「小さい波」で除かれたと分かる。
+    func testRejectedPeaks() {
+        let (x, r) = make()
+        let tw = r.map { $0 + 75 }
+        let longer = run(x, DetectSettings(minRRSec: 0.4))
+        let rejL = longer.rejectedPeaks(since: longer.n - 2500)
+        let gated = run(x, DetectSettings(ampGate: 0.6))
+        let rejG = gated.rejectedPeaks(since: gated.n - 2500)
+        let plain = run(x, DetectSettings())
+        let rejP = plain.rejectedPeaks(since: plain.n - 2500)
+        print("数えなかった山: 最短0.4秒=\(rejL.map { $0.reason.rawValue }) 小さい波=\(rejG.map { $0.reason.rawValue }) 既定=\(rejP.count)")
+        XCTAssertGreaterThanOrEqual(rejL.count, 8)
+        XCTAssertTrue(rejL.allSatisfy { $0.reason == .interval })
+        XCTAssertGreaterThan(overlap(rejL.map { $0.sample }, tw), 0.9)
+        XCTAssertGreaterThanOrEqual(rejG.count, 8)
+        XCTAssertTrue(rejG.allSatisfy { $0.reason == .small })
+        XCTAssertGreaterThan(overlap(rejG.map { $0.sample }, tw), 0.9)
+        XCTAssertEqual(rejP.count, 0, "既定ではT波もR波と数えるので、数えなかった山は無い")
+    }
+
+    func testPresets() {
+        var d = DetectSettings()
+        for (_, apply) in DetectSettings.presets { apply(&d) }
+        XCTAssertEqual(d.minRRSec, 0.38)
+        XCTAssertEqual(d.ampGate, 0.5)
+        XCTAssertEqual(d.polarity, .down)
+    }
+
     func testClamp() {
         let c = DetectSettings(minRRSec: 5, threshold: 0, polarity: .both, ampGate: 2).clamped()
         XCTAssertEqual(c.minRRSec, 0.6)

@@ -168,8 +168,16 @@ struct DetectControls: View {
     var body: some View {
         let d = model.detect
         DisclosureGroup(isExpanded: $open) {
-            Text("▼がT波・U波(R波の後のなだらかな山)に付くときに変えます。変えたらすぐ効きます。")
+            Text("上の心電図を見ながら、▼がT波・U波(R波の後のなだらかな山)に付いたら変えます。変えたらすぐ効きます。×○△は数えなかった山です。本物のR波に付いたら戻してください。")
                 .font(.caption).foregroundColor(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(DetectSettings.presets.indices, id: \.self) { i in
+                        Button(DetectSettings.presets[i].name) { change { DetectSettings.presets[i].apply(&$0) } }
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
             Stepper(value: Binding(get: { d.minRRSec * 1000 }, set: { v in change { $0.minRRSec = v / 1000 } }),
                     in: 200...600, step: 20) {
                 VStack(alignment: .leading) {
