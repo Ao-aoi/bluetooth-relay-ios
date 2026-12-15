@@ -1,0 +1,31 @@
+name: android
+on:
+  push:
+    paths:
+      - "android/**"
+      - "Analysis/Tests/EcgCoreTests/Fixtures/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: 解析部のテスト(iPhone版と同じ正解データ)
+        run: ./gradlew --no-daemon :ecgcore:test
+      - name: APKを作る
+        run: ./gradlew --no-daemon :app:assembleDebug
+      - name: 名前をそろえる
+        run: cp app/build/outputs/apk/debug/app-debug.apk BluetoothRelay-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BluetoothRelay-apk
+          path: android/BluetoothRelay-android.apk
