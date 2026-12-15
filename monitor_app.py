@@ -1,0 +1,825 @@
+"""心電図モニター(新しい画面)。iPhoneアプリの心電図と解析結果(心拍数・RiR)を、PCのウィンドウに表示する。
+複数のiPhone・複数の心電計を同時に表示できる。PCでは解析しない(iPhoneが計算した値をそのまま描く)。
+
+pc_monitor.py と同じ通信(WebSocket・TLS・ポート9751・確認コード)で受け取る。画面だけを PySide6 + pyqtgraph で作り直したもの。
+
+画面:
+    上のボタン「全部」「1」「2」…で、全台 ⇄ 1台を切り替える。行(名前や心電図)をクリックしても切り替わる。
+    キー: 0 または A = 全部、1〜9 = その台、← → = 順に切り替え。
+    1台を選ぶと、右に「R波の検出」の設定が出る。▼がT波・U波に付いていたら、見ながら設定を変える(すぐ効く)。
+    心電図の印: ▼ = R波として数えた山、× = 間隔で除外、○ = 小さい波で除外、△ = しきい値に届かず。
+
+使い方:
+    pip install PySide6-Essentials pyqtgraph numpy websockets zeroconf cryptography
+    python monitor_app.py                  (表示する時間を変えるとき: --minutes 30 --ecg-seconds 10)
+    python monitor_app.py --demo           (iPhoneが無くても、作り物の心電図で画面を試せる)
+"""
+import argparse
+import asyncio
+import json
+import math
+import os
+import sys
+import threading
+import time
+
+import numpy as np
+
+import pc_monitor as core
+import relay_tls
+
+# ---- 見た目 ----
+BG = "#0f1419"          # ウィンドウの地
+PANEL = "#182029"       # カードの地
+PANEL_HI = "#1f2a36"    # 選んでいるカード
+LINE = "#2a3644"        # 区切り線
+TEXT = "#e6edf3"
+SUB = "#8b98a7"
+ACCENT = "#4c9ffe"
+UNIT_COLORS = ["#ff6b6b", "#4dabf7", "#51cf66", "#cc5de8", "#ffa94d", "#20c997", "#f783ac", "#94d82d", "#adb5bd"]
+QUALITY = {0: ("良好", "#51cf66"), 1: ("注意", "#ffa94d"), 2: ("不良", "#ff6b6b")}
+STATE_COLORS = {"安静": "#51cf66", "軽い動き": "#ffa94d", "運動": "#ff6b6b"}
+REJECT = {  # 理由 → (印, 色, 説明)
+    "interval": ("x", "#ffa94d", "間隔で除外"),
+    "small": ("o", "#adb5bd", "小さい波で除外"),
+    "threshold": ("t1", "#cc5de8", "しきい値に届かず"),
+}
+POLARITY = {"up": "上", "down": "下", "both": "上下とも"}
+PRESETS = [  # iPhoneアプリの DetectSettings.presets と同じ
+    ("T波よけ(間隔 380ms)", {"minRR": 380.0}),
+    ("T波よけ(小さい波 50%)", {"ampGate": 0.5}),
+    ("R波が下向き", {"polarity": "down"}),
+]
+ECG_FPS_MS = 40         # 心電図を動かす間隔[ミリ秒]
+ECG_DELAY = core.ECG_DELAY
+
+
+def unit_color(i):
+    return UNIT_COLORS[i % len(UNIT_COLORS)]
+
+
+def short_name(device, name):
+    return device or name
+
+
+STYLE = f"""
+QWidget {{ background: {BG}; color: {TEXT}; font-size: 13px; }}
+QLabel {{ background: transparent; }}
+QFrame#card {{ background: {PANEL}; border: 1px solid {LINE}; border-radius: 12px; }}
+QFrame#card[selected="true"] {{ background: {PANEL_HI}; border: 1px solid {ACCENT}; }}
+QFrame#panel {{ background: {PANEL}; border: 1px solid {LINE}; border-radius: 12px; }}
+QFrame#bar {{ background: {PANEL}; border-bottom: 1px solid {LINE}; }}
+QPushButton {{ background: #243140; border: 1px solid {LINE}; border-radius: 8px; padding: 5px 12px; color: {TEXT}; }}
+QPushButton:hover {{ background: #2d3d4f; }}
+QPushButton:pressed {{ background: #35495e; }}
+QPushButton:disabled {{ color: #5c6773; background: #1b232c; }}
+QPushButton[tab="true"] {{ border-radius: 13px; padding: 5px 16px; font-weight: 600; }}
+QPushButton[tab="true"][on="true"] {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
+QPushButton[seg="true"][on="true"] {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
+QPushButton[small="true"] {{ padding: 2px 0px; min-width: 30px; max-width: 30px; font-size: 15px; font-weight: 700; }}
+QPushButton[preset="true"] {{ text-align: left; padding: 7px 12px; }}
+QScrollArea {{ border: none; }}
+QToolTip {{ background: {PANEL_HI}; color: {TEXT}; border: 1px solid {LINE}; }}
+"""
+
+
+def setup_fonts(QtGui, app):
+    """日本語が化けないよう、同梱のフォント(fonts/ipaexg.ttf)を登録し、このPCにある読みやすい日本語フォントを選ぶ。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for base in (here, os.path.dirname(os.path.abspath(sys.argv[0]))):
+        path = os.path.join(base, "fonts", "ipaexg.ttf")
+        if os.path.exists(path):
+            QtGui.QFontDatabase.addApplicationFont(path)
+            break
+    have = set(QtGui.QFontDatabase.families())
+    for name in ["Yu Gothic UI", "Meiryo UI", "BIZ UDPGothic", "Hiragino Sans", "Noto Sans CJK JP", "IPAexGothic"]:
+        if name in have:
+            f = QtGui.QFont(name, 10)
+            app.setFont(f)
+            return name
+    return None
+
+
+def run(args):
+    from PySide6 import QtCore, QtGui, QtWidgets
+    import pyqtgraph as pg
+
+    pg.setConfigOptions(antialias=True, background=PANEL, foreground=SUB)
+
+    def label(text="", size=13, color=TEXT, bold=False):
+        w = QtWidgets.QLabel(text)
+        w.setStyleSheet(f"color: {color}; font-size: {size}px; font-weight: {700 if bold else 400};")
+        return w
+
+    def recolor(w, color, size, bold=False):
+        w.setStyleSheet(f"color: {color}; font-size: {size}px; font-weight: {700 if bold else 400};")
+
+    def chip(text, color):
+        w = QtWidgets.QLabel(text)
+        w.setStyleSheet(f"color: {color}; background: {color}22; border: 1px solid {color}66; border-radius: 8px;"
+                        f" padding: 1px 8px; font-size: 12px;")
+        return w
+
+    def rechip(w, color):
+        w.setStyleSheet(f"color: {color}; background: {color}22; border: 1px solid {color}66; border-radius: 8px;"
+                        f" padding: 1px 8px; font-size: 12px;")
+
+    def set_prop(w, name, value):
+        w.setProperty(name, value)
+        w.style().unpolish(w)
+        w.style().polish(w)
+
+    def plot_widget(minutes_axis=True):
+        p = pg.PlotWidget()
+        p.setMenuEnabled(False)
+        p.setMouseEnabled(False, False)
+        p.hideButtons()
+        p.getPlotItem().setContentsMargins(2, 2, 6, 2)
+        for ax in ("left", "bottom"):
+            a = p.getAxis(ax)
+            a.setPen(pg.mkPen(LINE))
+            a.setTextPen(pg.mkPen(SUB))
+            a.setStyle(tickFont=QtGui.QFont(QtWidgets.QApplication.font().family(), 8))
+        p.showGrid(x=True, y=True, alpha=0.12)
+        return p
+
+    def fit_ticks(p, lo, hi, steps):
+        """縦軸の目盛りを、グラフの高さに収まる数だけにする(小さいグラフで文字が重ならないように)。"""
+        room = max(2, int(p.getPlotItem().getViewBox().height() / 22))
+        for step in steps:
+            if (hi - lo) / step <= room:
+                break
+        first = math.ceil(lo / step) * step
+        ticks = []
+        v = first
+        while v <= hi + 1e-9:
+            ticks.append((v, f"{v:g}"))
+            v += step
+        p.getAxis("left").setTicks([ticks, []])
+
+    class Clickable(QtWidgets.QFrame):
+        clicked = QtCore.Signal()
+
+        def mousePressEvent(self, ev):
+            self.clicked.emit()
+            super().mousePressEvent(ev)
+
+    # ---- 1台ぶんの表示 ----
+    class Unit:
+        """心電計1台ぶんのウィジェット。big=True は1台を大きく出すとき。"""
+
+        def __init__(self, win, i, big):
+            self.win, self.i, self.big = win, i, big
+            color = unit_color(i)
+            self.color = color
+            # 左のカード
+            self.card = Clickable()
+            self.card.setObjectName("card")
+            self.card.setCursor(QtCore.Qt.PointingHandCursor)
+            self.card.clicked.connect(lambda: win.set_mode(0 if win.mode == i + 1 else i + 1))
+            v = QtWidgets.QVBoxLayout(self.card)
+            v.setContentsMargins(14, 10, 14, 10)
+            v.setSpacing(2)
+            head = QtWidgets.QHBoxLayout()
+            self.badge = label(str(i + 1), 12, "white", True)
+            self.badge.setAlignment(QtCore.Qt.AlignCenter)
+            self.badge.setFixedSize(22, 22)
+            self.badge.setStyleSheet(f"background: {color}; color: #0f1419; border-radius: 10px; font-weight: 700; font-size: 12px;")
+            self.name = label("", 15, color, True)
+            head.addWidget(self.badge)
+            head.addWidget(self.name, 1)
+            v.addLayout(head)
+            self.phone = label("", 11, SUB)
+            v.addWidget(self.phone)
+            hr_row = QtWidgets.QHBoxLayout()
+            self.hr = label("--", 46 if big else 40, TEXT, True)
+            unit_l = label("bpm", 13, SUB)
+            hr_row.addWidget(self.hr)
+            hr_row.addWidget(unit_l, 0, QtCore.Qt.AlignBottom)
+            hr_row.addStretch(1)
+            v.addLayout(hr_row)
+            self.rir = label("RiR --", 16, "#74c0fc", True)
+            v.addWidget(self.rir)
+            chips = QtWidgets.QHBoxLayout()
+            chips.setSpacing(6)
+            self.q_chip = chip("信号 --", SUB)
+            self.s_chip = chip("--", SUB)
+            chips.addWidget(self.q_chip)
+            chips.addWidget(self.s_chip)
+            chips.addStretch(1)
+            v.addLayout(chips)
+            self.det = label("", 12, "#ffa94d")
+            self.det.setWordWrap(True)
+            v.addWidget(self.det)
+            v.addStretch(1)
+            v.addWidget(label("クリックで全部に戻る" if big else "クリックでこの台だけを大きく表示", 11, "#5c6773"))
+            self.card.setMinimumWidth(230)
+            self.card.setMaximumWidth(290)
+
+            # 心電図
+            self.ecg = plot_widget()
+            self.ecg.setXRange(-win.ecg_seconds, 0, padding=0)
+            self.ecg.getAxis("left").setStyle(showValues=False)
+            self.ecg.getAxis("left").setWidth(6)
+            self.ecg.getPlotItem().getViewBox().setDefaultPadding(0)
+            self.ecg.scene().sigMouseClicked.connect(lambda ev: win.set_mode(0 if win.mode == i + 1 else i + 1))
+            self.line = self.ecg.plot([], [], pen=pg.mkPen(color, width=1.6))
+            self.marks = pg.ScatterPlotItem(symbol="t", size=11, brush=pg.mkBrush(color), pen=pg.mkPen(None))
+            self.ecg.addItem(self.marks)
+            self.rej = {}
+            for why, (sym, col, _) in REJECT.items():
+                it = pg.ScatterPlotItem(symbol=sym, size=11, brush=pg.mkBrush(col if sym != "o" else None),
+                                        pen=pg.mkPen(col, width=2))
+                self.ecg.addItem(it)
+                self.rej[why] = it
+            self.note = pg.TextItem("", color=SUB, anchor=(0.5, 0.5))
+            self.ecg.addItem(self.note)
+            self.head = None
+            self.ylim = None
+
+            # 心拍数・RiR
+            self.hr_plot = plot_widget()
+            self.rir_plot = plot_widget()
+            self.rir_plot.setXLink(self.hr_plot)
+            self.hr_curve = self.hr_plot.plot([], [], pen=pg.mkPen("#ff6b6b", width=1.6))
+            self.rir_curve = self.rir_plot.plot([], [], pen=pg.mkPen("#74c0fc", width=1.6), connect="finite")
+            self.rir_plot.setYRange(0, 1, padding=0.02)
+            self.hr_plot.setTitle("心拍数 [bpm]", color=SUB, size="9pt", justify="left")
+            self.rir_plot.setTitle("RiR (横軸は分)", color=SUB, size="9pt", justify="left")
+            self.hr_plot.getAxis("bottom").setStyle(showValues=False)
+            self.hr_plot.getAxis("left").setWidth(34)
+            self.rir_plot.getAxis("left").setWidth(34)
+
+        def set_selected(self, on):
+            set_prop(self.card, "selected", "true" if on else "false")
+
+        def update_info(self, u):
+            last, connected = u["last"], u["connected"]
+            gray = SUB
+            self.name.setText(short_name(u["device"], u["name"]))
+            self.phone.setText(u["name"] + ("" if connected else "  ・ 切断"))
+            hr, rir, q = last.get("hr"), last.get("rir"), last.get("quality")
+            self.hr.setText("--" if hr is None else f"{hr:.0f}")
+            recolor(self.hr, TEXT if connected else gray, 46 if self.big else 40, True)
+            if rir is not None:
+                self.rir.setText(f"RiR {rir:.3f}")
+            elif hr is None:
+                self.rir.setText("RiR --")
+            else:
+                vs, sp = last.get("validSec", 0) or 0, last.get("validSpan", 0) or 0
+                self.rir.setText(f"RiR 準備中 {min(vs, sp):.0f}/{sp:.0f}秒")
+            qt, qc = QUALITY.get(q, ("--", gray))
+            st = str(last.get("state", "不明"))
+            sc = STATE_COLORS.get(st, gray) if connected else gray
+            if not connected:
+                qc = gray
+            self.q_chip.setText("信号 " + qt)
+            rechip(self.q_chip, qc)
+            self.s_chip.setText(st)
+            rechip(self.s_chip, sc)
+            d = last.get("detect")
+            if isinstance(d, dict) and not d.get("default", True):
+                self.det.setText("R波の検出: " + core.detect_summary(d))
+            else:
+                self.det.setText("")
+            # 心拍数・RiR のグラフ
+            beats = u["beats"]
+            minutes = self.win.minutes
+            end = max(float(last.get("elapsed") or 0.0) / 60.0, minutes)
+            start = end - minutes
+            if beats:
+                t = np.array([b[0] for b in beats], dtype=float) / 60.0
+                hrv = np.array([b[1] for b in beats], dtype=float)
+                rv = np.array([np.nan if b[2] is None else b[2] for b in beats], dtype=float)
+                self.hr_curve.setData(t, hrv)
+                self.rir_curve.setData(t, rv)
+                shown = hrv[t >= start]
+                lo = min(50.0, float(np.nanmin(shown)) if len(shown) else 50.0) - 5
+                hi = max(120.0, float(np.nanmax(shown)) if len(shown) else 120.0) + 5
+                self.hr_plot.setYRange(lo, hi, padding=0)
+                fit_ticks(self.hr_plot, lo, hi, (10, 20, 40, 80))
+            else:
+                self.hr_curve.setData([], [])
+                self.rir_curve.setData([], [])
+                self.hr_plot.setYRange(45, 125, padding=0)
+            self.hr_plot.setXRange(start, end, padding=0)
+            fit_ticks(self.rir_plot, 0, 1, (0.2, 0.5, 1.0))
+
+        def update_ecg(self, u, now, dt):
+            fs = u["fs"]
+            wave, wave_end = u["wave"], u["wave_end"]
+            color = self.color if u["connected"] else SUB
+            self.line.setPen(pg.mkPen(color, width=1.6))
+            if wave_end is None:
+                self.line.setData([], [])
+                self.marks.setData([], [])
+                for it in self.rej.values():
+                    it.setData([], [])
+                self.note.setText("心電図はまだ届いていません(iPhoneアプリが古いと出ません)")
+                self.note.setPos(-self.win.ecg_seconds / 2, 0)
+                self.ecg.setYRange(-1, 1)
+                return
+            self.note.setText("")
+            target = wave_end - ECG_DELAY * fs + (now - u["wave_time"]) * fs
+            head = self.head
+            if head is None or abs(target - head) > 3 * fs:
+                head = target
+            else:
+                head += dt * fs
+                head += 0.1 * (target - head)
+            head = min(head, wave_end)
+            self.head = head
+            first = wave_end - len(wave)
+            w = int(self.win.ecg_seconds * fs)
+            pad = int(0.8 * fs)
+            a = int(head) - w - pad
+            b = min(int(head) + pad, wave_end)
+            seg = wave[max(0, a - first):max(0, b - first)]
+            seg_start = max(a, first)
+            if len(seg) < 2:
+                self.line.setData([], [])
+                return
+            seg = np.asarray(seg, dtype=float)
+            if np.isfinite(seg).any():
+                seg = seg - np.nanmedian(seg)   # 端の平均の取り方で線が跳ねないよう、先に0付近へ寄せる
+            y = core.clean_ecg(seg, fs)
+            idx = np.arange(len(y)) + seg_start
+            keep = (idx > head - w) & (idx <= head)
+            xs = (idx[keep] - head) / fs
+            ys = y[keep]
+            self.line.setData(xs, ys, connect="finite")
+            vals = ys[np.isfinite(ys)]
+            if len(vals) <= 10:
+                return
+            lo, hi = np.percentile(vals, [0.5, 99.5])
+            span = max(hi - lo, 1.0)
+            want = (lo - 0.15 * span, hi + 0.35 * span)
+            lim = want if self.ylim is None else tuple(o + 0.15 * (n - o) for o, n in zip(self.ylim, want))
+            self.ylim = lim
+            self.ecg.setYRange(*lim, padding=0)
+            top = lim[1] - 0.09 * (lim[1] - lim[0])
+            pk = [p for p in u["peaks"] if head - w < p <= head]
+            self.marks.setData([(p - head) / fs for p in pk], [top] * len(pk))
+
+            def height(g):
+                k = int(g - seg_start)
+                if 0 <= k < len(y) and np.isfinite(y[k]):
+                    return y[max(0, k - 3):k + 4].max() + 0.08 * (lim[1] - lim[0])
+                return top
+            for why, it in self.rej.items():
+                gs = [g for g, r in u["rejected"].items() if r == why and head - w < g <= head]
+                it.setData([(g - head) / fs for g in gs], [min(top, height(g)) for g in gs])
+
+    # ---- R波の検出の設定(1台を選んだとき、右に出す) ----
+    class DetectPanel(QtWidgets.QFrame):
+        def __init__(self, win):
+            super().__init__()
+            self.win = win
+            self.setObjectName("panel")
+            self.setFixedWidth(330)
+            v = QtWidgets.QVBoxLayout(self)
+            v.setContentsMargins(16, 14, 16, 14)
+            v.setSpacing(8)
+            v.addWidget(label("R波の検出", 17, TEXT, True))
+            self.who = label("", 12, SUB)
+            v.addWidget(self.who)
+            hint = label("▼がT波・U波(R波の後のなだらかな山)に付いたら変えます。押すとすぐ効きます。"
+                         "×○△が本物のR波に付いたら戻してください。", 12, SUB)
+            hint.setWordWrap(True)
+            v.addWidget(hint)
+            v.addSpacing(4)
+            v.addWidget(label("よく使う変え方", 12, SUB, True))
+            self.presets = []
+            for name, change in PRESETS:
+                b = QtWidgets.QPushButton(name)
+                set_prop(b, "preset", "true")
+                b.clicked.connect(lambda _=False, c=change: self.send(c))
+                v.addWidget(b)
+                self.presets.append(b)
+            v.addSpacing(6)
+            v.addWidget(label("細かく変える", 12, SUB, True))
+            self.rows = {}
+            for key, title in (("minRR", "最短間隔"), ("ampGate", "小さい波を除く"), ("threshold", "しきい値")):
+                h = QtWidgets.QHBoxLayout()
+                t = label(title, 13)
+                val = label("", 14, TEXT, True)
+                val.setMinimumWidth(92)
+                val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                minus, plus = QtWidgets.QPushButton("−"), QtWidgets.QPushButton("+")
+                for b in (minus, plus):
+                    set_prop(b, "small", "true")
+                minus.clicked.connect(lambda _=False, k=key: self.step(k, -1))
+                plus.clicked.connect(lambda _=False, k=key: self.step(k, +1))
+                h.addWidget(t, 1)
+                h.addWidget(val)
+                h.addWidget(minus)
+                h.addWidget(plus)
+                v.addLayout(h)
+                sub = label("", 11, SUB)
+                v.addWidget(sub)
+                self.rows[key] = (val, minus, plus, sub)
+            h = QtWidgets.QHBoxLayout()
+            h.addWidget(label("R波の向き", 13), 1)
+            self.pol = {}
+            for key in ("up", "down", "both"):
+                b = QtWidgets.QPushButton(POLARITY[key])
+                set_prop(b, "seg", "true")
+                b.clicked.connect(lambda _=False, k=key: self.send({"polarity": k}))
+                h.addWidget(b)
+                self.pol[key] = b
+            v.addLayout(h)
+            self.reset = QtWidgets.QPushButton("既定に戻す")
+            self.reset.clicked.connect(lambda: self.send({"reset": True}))
+            v.addWidget(self.reset)
+            v.addSpacing(6)
+            v.addWidget(label("心電図の印", 12, SUB, True))
+            leg = QtWidgets.QGridLayout()
+            leg.setHorizontalSpacing(8)
+            leg.setVerticalSpacing(2)
+            items = [("▼", "R波として数えた山", TEXT)] + [
+                ({"x": "×", "o": "○", "t1": "△"}[sym], text, col) for sym, col, text in REJECT.values()]
+            self.counts = []
+            for r, (mark, text, col) in enumerate(items):
+                m = label(mark, 14, col, True)
+                leg.addWidget(m, r, 0)
+                leg.addWidget(label(text, 12, SUB), r, 1)
+                c = label("", 12, SUB)
+                c.setAlignment(QtCore.Qt.AlignRight)
+                leg.addWidget(c, r, 2)
+                self.counts.append(c)
+            leg.setColumnStretch(1, 1)
+            v.addLayout(leg)
+            self.status = label("", 11, "#ffa94d")
+            self.status.setWordWrap(True)
+            v.addWidget(self.status)
+            v.addStretch(1)
+            self.d = None
+            self.i = None
+
+        def send(self, change):
+            if self.i is None:
+                return
+            if self.win.monitor.send_detect(self.i, change):
+                self.status.setText("")
+                self.refresh()
+            else:
+                self.status.setText("iPhoneとつながっていないため、送れませんでした")
+
+        def step(self, key, sign):
+            d = self.d or {}
+            if key == "minRR":
+                cur = float(d.get("minRR", 261))
+                new = min(600.0, max(200.0, round((cur + 20 * sign) / 20) * 20.0))
+            elif key == "ampGate":
+                new = min(0.9, max(0.0, round(float(d.get("ampGate", 0)) + 0.1 * sign, 1)))
+            else:
+                new = min(15.0, max(1.5, float(d.get("threshold", 4)) + 0.5 * sign))
+            self.send({key: new})
+
+        def refresh(self):
+            u = self.win.current_unit()
+            if u is None:
+                return
+            self.i = self.win.mode - 1
+            self.who.setText(f"{self.win.mode}  {short_name(u['device'], u['name'])}  ・ {u['name']}")
+            d = self.win.monitor.detect_of(self.i)
+            self.d = d
+            ok = d is not None and u["connected"] and bool(u["device"])
+            for b in self.presets + list(self.pol.values()) + [self.reset]:
+                b.setEnabled(ok)
+            for val, minus, plus, sub in self.rows.values():
+                minus.setEnabled(ok)
+                plus.setEnabled(ok)
+            if d is None:
+                for val, _, _, sub in self.rows.values():
+                    val.setText("--")
+                    sub.setText("")
+                self.status.setText("このiPhoneアプリは古いため、PCから変えられません。新しい版を入れてください。")
+                return
+            if not u["connected"]:
+                self.status.setText("iPhoneとつながっていないため、変えられません")
+            elif not self.status.text().startswith("iPhoneとつながっていない"):
+                self.status.setText("")
+            rr, gate, thr = float(d.get("minRR", 261)), float(d.get("ampGate", 0)), float(d.get("threshold", 4))
+            self.rows["minRR"][0].setText(f"{rr:.0f} ms")
+            self.rows["minRR"][3].setText(f"数えられる心拍数は {60000 / rr:.0f} bpm まで")
+            self.rows["ampGate"][0].setText("切" if gate <= 0 else f"{gate * 100:.0f}% 未満")
+            self.rows["ampGate"][3].setText("直近のR波の大きさに対する割合" + (f" ・ 除いた山 {int(d.get('dropped', 0))}" if gate > 0 else ""))
+            self.rows["threshold"][0].setText(f"{thr:.1f}")
+            self.rows["threshold"][3].setText("上げると小さな山を拾いにくい(上げすぎるとR波も落とす)")
+            pol = str(d.get("polarity", "up"))
+            for k, b in self.pol.items():
+                set_prop(b, "on", "true" if k == pol else "false")
+            self.reset.setEnabled(ok and not d.get("default", True))
+            # 表示中の心電図の印の数
+            fs = u["fs"]
+            end = u["wave_end"] or 0
+            lo = end - self.win.ecg_seconds * fs
+            n_pk = sum(1 for p in u["peaks"] if p > lo)
+            rej = [r for g, r in u["rejected"].items() if g > lo]
+            for c, n in zip(self.counts, [n_pk] + [rej.count(k) for k in REJECT]):
+                c.setText(str(n))
+
+    # ---- ウィンドウ ----
+    class Window(QtWidgets.QWidget):
+        def __init__(self, monitor, minutes, ecg_seconds, ip, port):
+            super().__init__()
+            self.monitor, self.minutes, self.ecg_seconds = monitor, minutes, ecg_seconds
+            self.mode = 0
+            self.units = []
+            self.widgets = []
+            self.layout_key = None
+            self.last_fast = time.time()
+            self.setWindowTitle("心電図モニター")
+            self.resize(1400, 860)
+            root = QtWidgets.QVBoxLayout(self)
+            root.setContentsMargins(0, 0, 0, 0)
+            root.setSpacing(0)
+            # 上のバー
+            bar = QtWidgets.QFrame()
+            bar.setObjectName("bar")
+            hb = QtWidgets.QHBoxLayout(bar)
+            hb.setContentsMargins(18, 10, 18, 10)
+            hb.setSpacing(8)
+            title = label("心電図モニター", 17, TEXT, True)
+            hb.addWidget(title)
+            hb.addSpacing(16)
+            self.tabs_box = QtWidgets.QHBoxLayout()
+            self.tabs_box.setSpacing(6)
+            hb.addLayout(self.tabs_box)
+            hb.addStretch(1)
+            self.conn = chip("待機中", SUB)
+            hb.addWidget(self.conn)
+            hb.addWidget(label(f"{ip}:{port}", 12, SUB))
+            hb.addWidget(chip("確認コード " + relay_tls.code(), ACCENT))
+            root.addWidget(bar)
+            self.body = QtWidgets.QWidget()
+            root.addWidget(self.body, 1)
+            self.body_layout = QtWidgets.QHBoxLayout(self.body)
+            self.body_layout.setContentsMargins(14, 12, 14, 12)
+            self.body_layout.setSpacing(12)
+            self.content = None
+            self.panel = DetectPanel(self)
+            self.panel.hide()
+            self.ip, self.port = ip, port
+
+            self.t_full = QtCore.QTimer(self)
+            self.t_full.timeout.connect(self.full)
+            self.t_full.start(1000)
+            self.t_fast = QtCore.QTimer(self)
+            self.t_fast.timeout.connect(self.fast)
+            self.t_fast.start(ECG_FPS_MS)
+            QtGui.QShortcut(QtGui.QKeySequence("0"), self, lambda: self.set_mode(0))
+            QtGui.QShortcut(QtGui.QKeySequence("A"), self, lambda: self.set_mode(0))
+            for k in range(1, 10):
+                QtGui.QShortcut(QtGui.QKeySequence(str(k)), self, lambda k=k: self.set_mode(k))
+            QtGui.QShortcut(QtGui.QKeySequence("Right"), self, lambda: self.set_mode((self.mode + 1) % (len(self.units) + 1)))
+            QtGui.QShortcut(QtGui.QKeySequence("Left"), self, lambda: self.set_mode((self.mode - 1) % (len(self.units) + 1)))
+            self.full()
+
+        def current_unit(self):
+            if 1 <= self.mode <= len(self.units):
+                return self.units[self.mode - 1]
+            return None
+
+        def set_mode(self, mode):
+            mode = max(0, min(len(self.units), mode))
+            if mode != self.mode:
+                self.mode = mode
+                self.layout_key = None
+                self.full()
+
+        # 台数や表示の切り替えが変わったら、作り直す
+        def rebuild(self):
+            n = len(self.units)
+            if self.content is not None:
+                self.body_layout.removeWidget(self.content)
+                self.content.deleteLater()
+            self.body_layout.removeWidget(self.panel)
+            self.panel.hide()
+            # タブ
+            while self.tabs_box.count():
+                w = self.tabs_box.takeAt(0).widget()
+                if w:
+                    w.deleteLater()
+            if n:
+                for m, text in [(0, "全部")] + [(k + 1, f"{k + 1}  {short_name(u['device'], u['name'])}")
+                                               for k, u in enumerate(self.units)]:
+                    b = QtWidgets.QPushButton(text)
+                    set_prop(b, "tab", "true")
+                    set_prop(b, "on", "true" if m == self.mode else "false")
+                    if m:
+                        c = unit_color(m - 1)
+                        if m != self.mode:
+                            b.setStyleSheet(f"QPushButton {{ color: {c}; border-color: {c}88; }}")
+                    b.setCursor(QtCore.Qt.PointingHandCursor)
+                    b.clicked.connect(lambda _=False, m=m: self.set_mode(m))
+                    self.tabs_box.addWidget(b)
+            self.content = QtWidgets.QWidget()
+            self.body_layout.insertWidget(0, self.content, 1)
+            self.widgets = []
+            if n == 0:
+                v = QtWidgets.QVBoxLayout(self.content)
+                v.addStretch(1)
+                for text, size, color in (("iPhoneからの接続を待っています", 22, TEXT),
+                                          (f"このPCのIPアドレス {self.ip}  ポート {self.port}", 15, SUB),
+                                          ("確認コード " + relay_tls.code(), 30, ACCENT),
+                                          ("iPhoneアプリの「接続」タブでこのPCを選び、「PCに解析結果を表示」を始めてください", 13, SUB)):
+                    w = label(text, size, color, size >= 22)
+                    w.setAlignment(QtCore.Qt.AlignCenter)
+                    v.addWidget(w)
+                    v.addSpacing(8)
+                v.addStretch(1)
+                return
+            g = QtWidgets.QGridLayout(self.content)
+            g.setContentsMargins(0, 0, 0, 0)
+            g.setHorizontalSpacing(10)
+            g.setVerticalSpacing(10)
+            if self.mode == 0:
+                # 全部: 1台1行(カード | 心電図 | 心拍数・RiR)
+                for k in range(n):
+                    u = Unit(self, k, big=False)
+                    g.addWidget(u.card, 2 * k, 0, 2, 1)
+                    g.addWidget(u.ecg, 2 * k, 1, 2, 1)
+                    g.addWidget(u.hr_plot, 2 * k, 2)
+                    g.addWidget(u.rir_plot, 2 * k + 1, 2)
+                    self.widgets.append(u)
+                g.setColumnStretch(1, 5)
+                g.setColumnStretch(2, 2)
+            else:
+                # 1台: 上に大きな心電図、下にカードと心拍数・RiR、右にR波の検出の設定
+                k = self.mode - 1
+                u = Unit(self, k, big=True)
+                u.set_selected(True)
+                g.addWidget(u.ecg, 0, 0, 1, 3)
+                g.addWidget(u.card, 1, 0)
+                g.addWidget(u.hr_plot, 1, 1)
+                g.addWidget(u.rir_plot, 1, 2)
+                g.setRowStretch(0, 5)
+                g.setRowStretch(1, 3)
+                g.setColumnStretch(1, 1)
+                g.setColumnStretch(2, 1)
+                self.widgets.append(u)
+                self.body_layout.addWidget(self.panel)
+                self.panel.show()
+
+        def full(self):
+            self.units = self.monitor.units()
+            n = len(self.units)
+            self.mode = min(self.mode, n)
+            key = (n, self.mode, tuple(u["key"] for u in self.units))
+            if key != self.layout_key:
+                self.layout_key = key
+                self.rebuild()
+            live = sum(1 for u in self.units if u["connected"])
+            if n == 0:
+                self.conn.setText("待機中")
+            else:
+                self.conn.setText(f"受信中 {live}/{n}台")
+            for w in self.widgets:
+                w.update_info(self.units[w.i])
+            if self.mode:
+                self.panel.refresh()
+
+        def fast(self):
+            now = time.time()
+            dt = min(1.0, now - self.last_fast)
+            self.last_fast = now
+            if not self.widgets:
+                return
+            units = self.monitor.units()
+            for w in self.widgets:
+                if w.i < len(units):
+                    w.update_ecg(units[w.i], now, dt)
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    setup_fonts(QtGui, app)
+    app.setStyleSheet(STYLE)
+    win = Window(args.monitor, args.minutes, args.ecg_seconds, args.ip, args.port)
+    return app, win
+
+
+# ---- 作り物のデータ(--demo) ----
+class DemoFeeder:
+    """iPhoneの代わりに、作り物の心電図と解析結果を1秒ごとに流す。R波の検出の設定も受け付ける(T波の扱いだけを真似る)。"""
+
+    def __init__(self, monitor, units=2):
+        self.monitor = monitor
+        self.fs = 250
+        self.units = []
+        for k in range(units):
+            self.units.append(dict(name=["あおいのiPhone", "研究室のiPhone", "隊員3のiPhone", "隊員4のiPhone", "隊員5のiPhone"][k % 5],
+                                   device=f"KK-00{12345678 + 1111111 * k}", hr=68 + 14 * k, t_amp=0.75 if k == 0 else 0.35,
+                                   detect=dict(minRR=261.0, threshold=4.0, polarity="up", ampGate=0.0, default=True, dropped=0),
+                                   beats=[], r=[], next_r=1.0))
+        self.n = 0
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+
+    class WS:
+        def __init__(self, feeder, k):
+            self.feeder, self.k = feeder, k
+
+        async def send(self, text):
+            m = json.loads(text)
+            u = self.feeder.units[self.k]
+            d = u["detect"]
+            ch = m.get("detect", {})
+            if ch.get("reset"):
+                d.update(minRR=261.0, threshold=4.0, polarity="up", ampGate=0.0)
+            for key in ("minRR", "threshold", "ampGate", "polarity"):
+                if key in ch:
+                    d[key] = ch[key]
+            d["default"] = (d["minRR"] == 261.0 and d["threshold"] == 4.0 and d["polarity"] == "up" and d["ampGate"] == 0)
+
+    def step(self):
+        """1秒ぶん進める。"""
+        fs = self.fs
+        n0 = self.n
+        n1 = n0 + fs
+        t = np.arange(n0, n1) / fs
+        for k, u in enumerate(self.units):
+            y = 40 * np.sin(2 * math.pi * 0.25 * t) + 6 * np.sin(2 * math.pi * 31 * t)
+            rr = 60.0 / u["hr"]
+            while u["next_r"] < n1 / fs + 1:
+                u["r"].append(u["next_r"])
+                u["next_r"] += rr * (1 + 0.04 * math.sin(u["next_r"] / 7 + k))
+            for c in u["r"]:
+                for off, amp, sig in ((-0.16, 60, 0.025), (0.0, 900, 0.011), (0.035, -220, 0.01), (0.3, 900 * u["t_amp"], 0.03)):
+                    cc = c + off
+                    if n0 / fs - 0.3 < cc < n1 / fs + 0.3:
+                        y += amp * np.exp(-0.5 * ((t - cc) / sig) ** 2)
+            u["r"] = [c for c in u["r"] if c > n0 / fs - 5]
+            d = u["detect"]
+            t_rejected = d["minRR"] >= 340 or d["ampGate"] >= 0.4 or u["t_amp"] < 0.5
+            why = "interval" if d["minRR"] >= 340 else "small"
+            recent = [c for c in u["r"] if n1 / fs - 3 - 0.6 < c < n1 / fs - 0.6]
+            peaks = [int(c * fs) for c in recent]
+            rejected = []
+            for c in recent:
+                g = int((c + 0.3) * fs)
+                if c + 0.3 > n1 / fs - 0.6:
+                    continue
+                if t_rejected:
+                    if u["t_amp"] >= 0.5:
+                        rejected.append([g, why])
+                else:
+                    peaks.append(g)
+            peaks.sort()
+            if t_rejected and u["t_amp"] >= 0.5 and why == "small":
+                d["dropped"] = d.get("dropped", 0) + 1
+            hr_now = u["hr"] * (1 if t_rejected else 2) + 3 * math.sin(n1 / fs / 9 + k)
+            elapsed = n1 / fs
+            u["beats"].append([elapsed, hr_now, 0.35 + 0.2 * math.sin(elapsed / 40 + k) if elapsed > 30 else None])
+            key = self.monitor.on_message(json.dumps(dict(
+                name=u["name"], device=u["device"], elapsed=elapsed, hr=hr_now,
+                rir=u["beats"][-1][2], validSec=min(elapsed, 120), validSpan=120, quality=0 if k != 1 else 1,
+                state=["安静", "軽い動き", "運動"][k % 3], **{"from": len(u["beats"]) - 1}, beats=[u["beats"][-1]],
+                fs=fs, waveStart=n0, wave=[int(v + 8192) for v in y], peaks=peaks, rejected=rejected, detect=dict(d))))
+            self.monitor.attach(key, DemoFeeder.WS(self, k), self.loop)
+        self.n = n1
+
+    def prefill(self, seconds):
+        for _ in range(seconds):
+            self.step()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="iPhoneアプリの心電図と解析結果をPCに表示する(新しい画面)")
+    ap.add_argument("--minutes", type=float, default=10.0, help="心拍数・RiRのグラフに表示する時間[分](既定10)")
+    ap.add_argument("--ecg-seconds", type=float, default=6.0, help="心電図に表示する長さ[秒](既定6)")
+    ap.add_argument("--port", type=int, default=core.PORT)
+    ap.add_argument("--demo", type=int, nargs="?", const=2, default=0, help="作り物のデータで試す(台数。既定2)")
+    args = ap.parse_args()
+    relay_tls.console_utf8()
+
+    monitor = core.Monitor()
+    args.monitor = monitor
+    args.ip = core.local_ip()
+    relay_tls.server_context()   # 鍵と証明書が無ければここで作る
+    if args.demo:
+        feeder = DemoFeeder(monitor, args.demo)
+        feeder.prefill(12)
+    else:
+        threading.Thread(target=lambda: asyncio.run(core.serve(monitor, args.port)), daemon=True).start()
+    try:   # exeをダブルクリックで開いたときは黒い画面が無いので、出せなくても続ける
+        print(f"待機中。このPCのIPアドレス: {args.ip}  ポート: {args.port}  確認コード: {relay_tls.code()}")
+    except Exception:
+        pass
+    app, win = run(args)
+    if args.demo:
+        from PySide6 import QtCore
+        t0 = time.time()
+        timer = QtCore.QTimer(win)
+
+        def tick():
+            while feeder.n / feeder.fs < 12 + (time.time() - t0):
+                feeder.step()
+        timer.timeout.connect(tick)
+        timer.start(250)
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

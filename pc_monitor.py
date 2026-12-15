@@ -80,6 +80,7 @@ class Phone:
         self.wave_end = None     # wave の最後のサンプルの次の通し番号(まだ届いていなければ None)
         self.wave_time = 0.0     # wave_end のサンプルが届いた時刻
         self.peaks = collections.deque(maxlen=200)
+        self.rejected = {}       # R波と数えなかった山: 通し番号 → 理由(interval / small / threshold)
         self.sent_detect = None  # PCから送ったR波の検出の設定(iPhoneの返事が届くまで、これを出す)
         self.sent_time = 0.0
 
@@ -105,11 +106,22 @@ class Phone:
     def update(self, msg):
         wave, start = msg.pop("wave", None), msg.pop("waveStart", None)
         peaks = msg.pop("peaks", None) or []
+        rejected = msg.pop("rejected", None)
         if wave is not None and start is not None:
             self.add_wave(int(start), [float(v) for v in wave], int(msg.get("fs") or 250))
             for pk in peaks:
                 if not self.peaks or pk > self.peaks[-1]:
                     self.peaks.append(int(pk))
+            if rejected is not None and self.wave_end is not None:
+                # 直近3秒ぶんは毎回送り直してくるので、その範囲は置き換える
+                cut = self.wave_end - 3 * self.fs
+                old = self.wave_end - len(self.wave)
+                self.rejected = {g: r for g, r in self.rejected.items() if old <= g < cut}
+                for item in rejected:
+                    try:
+                        self.rejected[int(item[0])] = str(item[1])
+                    except (TypeError, ValueError, IndexError):
+                        pass
         new = msg.pop("beats", [])
         i = int(msg.get("from", 0)) - self.base
         if 0 <= i <= len(self.beats):
@@ -191,6 +203,16 @@ class Monitor:
     def snapshot(self):
         with self.lock:
             return [(p.name, list(p.beats), dict(p.last), p.connected) for p in self.phones.values()]
+
+    def units(self):
+        """新しい画面(monitor_app.py)用に、1台ぶんの内容をまとめて写す。"""
+        with self.lock:
+            out = []
+            for (name, device), p in self.phones.items():
+                out.append(dict(key=(name, device), name=name, device=device, beats=list(p.beats), last=dict(p.last),
+                                connected=p.connected, wave=list(p.wave), wave_end=p.wave_end, wave_time=p.wave_time,
+                                fs=p.fs, peaks=list(p.peaks), rejected=dict(p.rejected)))
+            return out
 
     def waves(self):
         """心電図を描くのに要る分だけを写す。[(心電図, 最後の通し番号, 届いた時刻, fs, R波, つながっているか)]"""
