@@ -5,9 +5,10 @@ pc_monitor.py と同じ通信(WebSocket・TLS・ポート9751・確認コード)
 
 画面:
     上のボタン「全部」「1」「2」…で、全台 ⇄ 1台を切り替える。行(名前や心電図)をクリックしても切り替わる。
-    キー: 0 または A = 全部、1〜9 = その台、← → = 順に切り替え、V = 表示の切り替え。
+    キー: 0 または A = 全部、1〜9 = その台、← → = 順に切り替え、V = 表示の切り替え、L = ライト・ダークの切り替え。
     右上の「心電図を大きく」「心拍数・RiRを大きく」で表示を切り替える。後者は心電図を細い帯にして、心拍数とRiRの数字とグラフを大きく出す。
     選んだ表示は次に開いたときも続く(--view ecg / vitals で始めの表示を決めることもできる)。
+    右上の「ライト」「ダーク」で配色を切り替える。明るい部屋や画面の撮影にはライトが見やすい(--theme light / dark でも決められる)。
     1台を選ぶと、右に「R波の検出」の設定が出る。▼がT波・U波に付いていたら、見ながら設定を変える(すぐ効く)。
     心電図の印: ▼ = R波として数えた山、× = 間隔で除外、○ = 小さい波で除外、△ = しきい値に届かず。
 
@@ -31,21 +32,44 @@ import pc_monitor as core
 import relay_tls
 
 # ---- 見た目 ----
-BG = "#0f1419"          # ウィンドウの地
-PANEL = "#182029"       # カードの地
-PANEL_HI = "#1f2a36"    # 選んでいるカード
-LINE = "#2a3644"        # 区切り線
-TEXT = "#e6edf3"
-SUB = "#8b98a7"
-ACCENT = "#4c9ffe"
-UNIT_COLORS = ["#ff6b6b", "#4dabf7", "#51cf66", "#cc5de8", "#ffa94d", "#20c997", "#f783ac", "#94d82d", "#adb5bd"]
-QUALITY = {0: ("良好", "#51cf66"), 1: ("注意", "#ffa94d"), 2: ("不良", "#ff6b6b")}
-STATE_COLORS = {"安静": "#51cf66", "軽い動き": "#ffa94d", "運動": "#ff6b6b"}
-REJECT = {  # 理由 → (印, 色, 説明)
-    "interval": ("x", "#ffa94d", "間隔で除外"),
-    "small": ("o", "#adb5bd", "小さい波で除外"),
-    "threshold": ("t1", "#cc5de8", "しきい値に届かず"),
+# ダーク(暗い部屋や長時間の監視向け)とライト(明るい部屋・スクショ・資料向け)。右上のボタンか L キーで切り替える
+THEMES = {
+    "dark": dict(
+        BG="#0f1419", PANEL="#182029", PANEL_HI="#1f2a36", LINE="#2a3644", TEXT="#e6edf3", SUB="#8b98a7",
+        HINT="#5c6773", ACCENT="#4c9ffe", BTN="#243140", BTN_HOVER="#2d3d4f", BTN_DOWN="#35495e", BTN_OFF="#1b232c",
+        BADGE_TEXT="#0f1419", HR="#ff6b6b", RIR="#74c0fc", WARN="#ffa94d", GOOD="#51cf66", BAD="#ff6b6b",
+        UNIT_COLORS=["#ff6b6b", "#4dabf7", "#51cf66", "#cc5de8", "#ffa94d", "#20c997", "#f783ac", "#94d82d", "#adb5bd"],
+        REJECT_COLORS=["#ffa94d", "#adb5bd", "#cc5de8"]),
+    "light": dict(
+        BG="#f3f5f8", PANEL="#ffffff", PANEL_HI="#eef5ff", LINE="#d5dbe3", TEXT="#1b2430", SUB="#5f6b7a",
+        HINT="#9aa4b1", ACCENT="#1c6fe0", BTN="#f1f3f6", BTN_HOVER="#e6eaf0", BTN_DOWN="#d9dfe7", BTN_OFF="#f6f7f9",
+        BADGE_TEXT="#ffffff", HR="#e03131", RIR="#1971c2", WARN="#d9480f", GOOD="#2b8a3e", BAD="#e03131",
+        UNIT_COLORS=["#e03131", "#1971c2", "#2b8a3e", "#9c36b5", "#d9480f", "#0c8599", "#c2255c", "#5c940d", "#495057"],
+        REJECT_COLORS=["#d9480f", "#868e96", "#9c36b5"]),
 }
+
+
+# 色の名前(中身は apply_theme が入れる)
+BG = PANEL = PANEL_HI = LINE = TEXT = SUB = HINT = ACCENT = BTN = BTN_HOVER = BTN_DOWN = BTN_OFF = None
+BADGE_TEXT = HR = RIR = WARN = GOOD = BAD = THEME = None
+UNIT_COLORS, REJECT_COLORS, QUALITY, STATE_COLORS, REJECT = [], [], {}, {}, {}
+
+
+def apply_theme(name):
+    """配色を切り替える。画面の部品は作るときにこの色を読むので、切り替えたらウィンドウを作り直す。"""
+    global THEME, QUALITY, STATE_COLORS, REJECT
+    THEME = name if name in THEMES else "dark"
+    globals().update(THEMES[THEME])
+    QUALITY = {0: ("良好", GOOD), 1: ("注意", WARN), 2: ("不良", BAD)}
+    STATE_COLORS = {"安静": GOOD, "軽い動き": WARN, "運動": BAD}
+    REJECT = {  # 理由 → (印, 色, 説明)
+        "interval": ("x", REJECT_COLORS[0], "間隔で除外"),
+        "small": ("o", REJECT_COLORS[1], "小さい波で除外"),
+        "threshold": ("t1", REJECT_COLORS[2], "しきい値に届かず"),
+    }
+
+
+apply_theme("dark")
 POLARITY = {"up": "上", "down": "下", "both": "上下とも"}
 PRESETS = [  # iPhoneアプリの DetectSettings.presets と同じ
     ("T波よけ(間隔 380ms)", {"minRR": 380.0}),
@@ -69,17 +93,18 @@ def tab_name(name, n):
     return name if n <= 3 or len(name) <= 6 else "…" + name[-4:]
 
 
-STYLE = f"""
+def style():
+    return f"""
 QWidget {{ background: {BG}; color: {TEXT}; font-size: 13px; }}
 QLabel {{ background: transparent; }}
 QFrame#card {{ background: {PANEL}; border: 1px solid {LINE}; border-radius: 12px; }}
 QFrame#card[selected="true"] {{ background: {PANEL_HI}; border: 1px solid {ACCENT}; }}
 QFrame#panel {{ background: {PANEL}; border: 1px solid {LINE}; border-radius: 12px; }}
 QFrame#bar {{ background: {PANEL}; border-bottom: 1px solid {LINE}; }}
-QPushButton {{ background: #243140; border: 1px solid {LINE}; border-radius: 8px; padding: 5px 12px; color: {TEXT}; }}
-QPushButton:hover {{ background: #2d3d4f; }}
-QPushButton:pressed {{ background: #35495e; }}
-QPushButton:disabled {{ color: #5c6773; background: #1b232c; }}
+QPushButton {{ background: {BTN}; border: 1px solid {LINE}; border-radius: 8px; padding: 5px 12px; color: {TEXT}; }}
+QPushButton:hover {{ background: {BTN_HOVER}; }}
+QPushButton:pressed {{ background: {BTN_DOWN}; }}
+QPushButton:disabled {{ color: {HINT}; background: {BTN_OFF}; }}
 QPushButton[tab="true"] {{ border-radius: 13px; padding: 5px 16px; font-weight: 600; }}
 QPushButton[tab="true"][on="true"] {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
 QPushButton[seg="true"][on="true"] {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
@@ -113,7 +138,8 @@ def run(args):
 
     pg.setConfigOptions(antialias=True, background=PANEL, foreground=SUB)
 
-    def label(text="", size=13, color=TEXT, bold=False):
+    def label(text="", size=13, color=None, bold=False):
+        color = color or TEXT
         w = QtWidgets.QLabel(text)
         w.setStyleSheet(f"color: {color}; font-size: {size}px; font-weight: {700 if bold else 400};")
         return w
@@ -121,15 +147,19 @@ def run(args):
     def recolor(w, color, size, bold=False):
         w.setStyleSheet(f"color: {color}; font-size: {size}px; font-weight: {700 if bold else 400};")
 
+    def rgba(color, a):
+        # Qtの「#RRGGBBAA」は #AARRGGBB と読まれるので、透けた色は rgba() で書く
+        c = QtGui.QColor(color)
+        return f"rgba({c.red()}, {c.green()}, {c.blue()}, {a})"
+
     def chip(text, color):
         w = QtWidgets.QLabel(text)
-        w.setStyleSheet(f"color: {color}; background: {color}22; border: 1px solid {color}66; border-radius: 8px;"
-                        f" padding: 1px 8px; font-size: 12px;")
+        rechip(w, color)
         return w
 
     def rechip(w, color):
-        w.setStyleSheet(f"color: {color}; background: {color}22; border: 1px solid {color}66; border-radius: 8px;"
-                        f" padding: 1px 8px; font-size: 12px;")
+        w.setStyleSheet(f"color: {color}; background: {rgba(color, 0.13)}; border: 1px solid {rgba(color, 0.4)};"
+                        f" border-radius: 8px; padding: 1px 8px; font-size: 12px;")
 
     def set_prop(w, name, value):
         w.setProperty(name, value)
@@ -197,7 +227,7 @@ def run(args):
             self.badge = label(str(i + 1), 12, "white", True)
             self.badge.setAlignment(QtCore.Qt.AlignCenter)
             self.badge.setFixedSize(22, 22)
-            self.badge.setStyleSheet(f"background: {color}; color: #0f1419; border-radius: 10px; font-weight: 700; font-size: 12px;")
+            self.badge.setStyleSheet(f"background: {color}; color: {BADGE_TEXT}; border-radius: 10px; font-weight: 700; font-size: 12px;")
             self.name = label("", 15, color, True)
             head.addWidget(self.badge)
             head.addWidget(self.name, 1)
@@ -211,7 +241,7 @@ def run(args):
             hr_row.addWidget(unit_l, 0, QtCore.Qt.AlignBottom)
             hr_row.addStretch(1)
             v.addLayout(hr_row)
-            self.rir = label("RiR --", self.rir_size, "#74c0fc", True)
+            self.rir = label("RiR --", self.rir_size, RIR, True)
             v.addWidget(self.rir)
             chips = QtWidgets.QHBoxLayout()
             chips.setSpacing(6)
@@ -221,12 +251,12 @@ def run(args):
             chips.addWidget(self.s_chip)
             chips.addStretch(1)
             v.addLayout(chips)
-            self.det = label("", 12, "#ffa94d")
+            self.det = label("", 12, WARN)
             self.det.setWordWrap(True)
             v.addWidget(self.det)
             v.addStretch(1)
             if not many:
-                v.addWidget(label("クリックで全部に戻る" if big else "クリックでこの台だけを大きく表示", 11, "#5c6773"))
+                v.addWidget(label("クリックで全部に戻る" if big else "クリックでこの台だけを大きく表示", 11, HINT))
             self.card.setMinimumWidth(230)
             self.card.setMaximumWidth(380 if (big and vitals) else 290)
 
@@ -256,8 +286,8 @@ def run(args):
             self.rir_plot = plot_widget()
             self.rir_plot.setXLink(self.hr_plot)
             lw = 2.6 if vitals else 1.6
-            self.hr_curve = self.hr_plot.plot([], [], pen=pg.mkPen("#ff6b6b", width=lw))
-            self.rir_curve = self.rir_plot.plot([], [], pen=pg.mkPen("#74c0fc", width=lw), connect="finite")
+            self.hr_curve = self.hr_plot.plot([], [], pen=pg.mkPen(HR, width=lw))
+            self.rir_curve = self.rir_plot.plot([], [], pen=pg.mkPen(RIR, width=lw), connect="finite")
             if vitals:
                 # 心電図は細い帯にするので、時間の目盛りは出さない
                 self.ecg.hideAxis("bottom")
@@ -283,7 +313,7 @@ def run(args):
             hr, rir, q = last.get("hr"), last.get("rir"), last.get("quality")
             self.hr.setText("--" if hr is None else f"{hr:.0f}")
             recolor(self.hr, TEXT if connected else gray, self.hr_size, True)
-            recolor(self.rir, "#74c0fc" if connected else gray, self.rir_size if rir is not None else min(self.rir_size, 18), True)
+            recolor(self.rir, RIR if connected else gray, self.rir_size if rir is not None else min(self.rir_size, 18), True)
             if rir is not None:
                 self.rir.setText(f"RiR {rir:.3f}")
             elif hr is None:
@@ -472,7 +502,7 @@ def run(args):
                 self.counts.append(c)
             leg.setColumnStretch(1, 1)
             v.addLayout(leg)
-            self.status = label("", 11, "#ffa94d")
+            self.status = label("", 11, WARN)
             self.status.setWordWrap(True)
             v.addWidget(self.status)
             v.addStretch(1)
@@ -545,7 +575,7 @@ def run(args):
 
     # ---- ウィンドウ ----
     class Window(QtWidgets.QWidget):
-        def __init__(self, monitor, minutes, ecg_seconds, ip, port, view=None):
+        def __init__(self, monitor, minutes, ecg_seconds, ip, port, view=None, mode=0):
             super().__init__()
             self.monitor, self.minutes, self.ecg_seconds = monitor, minutes, ecg_seconds
             self.mode = 0
@@ -585,6 +615,11 @@ def run(args):
                 b.clicked.connect(lambda _=False, k=key: self.set_view(k))
                 hb.addWidget(b)
                 self.view_btns[key] = b
+            self.theme_btn = QtWidgets.QPushButton("ライト" if THEME == "dark" else "ダーク")
+            self.theme_btn.setToolTip("明るい配色と暗い配色を切り替える(L キー)")
+            self.theme_btn.setCursor(QtCore.Qt.PointingHandCursor)
+            self.theme_btn.clicked.connect(self.switch_theme)
+            hb.addWidget(self.theme_btn)
             hb.addSpacing(12)
             self.conn = chip("待機中", SUB)
             hb.addWidget(self.conn)
@@ -613,13 +648,29 @@ def run(args):
                 QtGui.QShortcut(QtGui.QKeySequence(str(k)), self, lambda k=k: self.set_mode(k))
             QtGui.QShortcut(QtGui.QKeySequence("Right"), self, lambda: self.set_mode((self.mode + 1) % (len(self.units) + 1)))
             QtGui.QShortcut(QtGui.QKeySequence("Left"), self, lambda: self.set_mode((self.mode - 1) % (len(self.units) + 1)))
+            QtGui.QShortcut(QtGui.QKeySequence("L"), self, self.switch_theme)
             QtGui.QShortcut(QtGui.QKeySequence("V"), self, lambda: self.set_view("vitals" if self.view == "ecg" else "ecg"))
+            self.mode = min(mode, len(self.monitor.units()))
             self.full()
 
         def current_unit(self):
             if 1 <= self.mode <= len(self.units):
                 return self.units[self.mode - 1]
             return None
+
+        def switch_theme(self):
+            theme = "light" if THEME == "dark" else "dark"
+            self.settings.setValue("theme", theme)
+            self.t_full.stop()
+            self.t_fast.stop()
+            new = open_window(theme, self.view, self.mode)
+            new.setGeometry(self.geometry())
+            if self.isMaximized():
+                new.showMaximized()
+            else:
+                new.show()
+            self.close()
+            self.deleteLater()
 
         def set_view(self, view):
             if view != self.view:
@@ -661,7 +712,7 @@ def run(args):
                     if m:
                         c = unit_color(m - 1)
                         if m != self.mode:
-                            b.setStyleSheet(f"QPushButton {{ color: {c}; border-color: {c}88; }}")
+                            b.setStyleSheet(f"QPushButton {{ color: {c}; border-color: {rgba(c, 0.55)}; }}")
                     b.setCursor(QtCore.Qt.PointingHandCursor)
                     b.clicked.connect(lambda _=False, m=m: self.set_mode(m))
                     self.tabs_box.addWidget(b)
@@ -773,8 +824,14 @@ def run(args):
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     setup_fonts(QtGui, app)
-    app.setStyleSheet(STYLE)
-    win = Window(args.monitor, args.minutes, args.ecg_seconds, args.ip, args.port, getattr(args, "view", None))
+    def open_window(theme, view=None, mode=0):
+        apply_theme(theme)
+        pg.setConfigOptions(background=PANEL, foreground=SUB)
+        app.setStyleSheet(style())
+        return Window(args.monitor, args.minutes, args.ecg_seconds, args.ip, args.port, view, mode)
+
+    saved = QtCore.QSettings("btrelay", "monitor_app").value("theme", "dark")
+    win = open_window(getattr(args, "theme", None) or str(saved), getattr(args, "view", None))
     return app, win
 
 
@@ -868,6 +925,7 @@ def main():
     ap.add_argument("--minutes", type=float, default=10.0, help="心拍数・RiRのグラフに表示する時間[分](既定10)")
     ap.add_argument("--ecg-seconds", type=float, default=6.0, help="心電図に表示する長さ[秒](既定6)")
     ap.add_argument("--port", type=int, default=core.PORT)
+    ap.add_argument("--theme", choices=["dark", "light"], help="配色(dark = 暗い、light = 明るい)。省くと前回の配色")
     ap.add_argument("--view", choices=["ecg", "vitals"], help="始めの表示(ecg = 心電図を大きく、vitals = 心拍数・RiRを大きく)。省くと前回の表示")
     ap.add_argument("--demo", type=int, nargs="?", const=2, default=0, help="作り物のデータで試す(台数。既定2)")
     args = ap.parse_args()
@@ -890,7 +948,7 @@ def main():
     if args.demo:
         from PySide6 import QtCore
         t0 = time.time()
-        timer = QtCore.QTimer(win)
+        timer = QtCore.QTimer(app)   # 配色を切り替えるとウィンドウを作り直すので、アプリに付けておく
 
         def tick():
             while feeder.n / feeder.fs < 12 + (time.time() - t0):
