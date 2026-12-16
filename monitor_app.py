@@ -5,7 +5,9 @@ pc_monitor.py と同じ通信(WebSocket・TLS・ポート9751・確認コード)
 
 画面:
     上のボタン「全部」「1」「2」…で、全台 ⇄ 1台を切り替える。行(名前や心電図)をクリックしても切り替わる。
-    キー: 0 または A = 全部、1〜9 = その台、← → = 順に切り替え。
+    キー: 0 または A = 全部、1〜9 = その台、← → = 順に切り替え、V = 表示の切り替え。
+    右上の「心電図を大きく」「心拍数・RiRを大きく」で表示を切り替える。後者は心電図を細い帯にして、心拍数とRiRの数字とグラフを大きく出す。
+    選んだ表示は次に開いたときも続く(--view ecg / vitals で始めの表示を決めることもできる)。
     1台を選ぶと、右に「R波の検出」の設定が出る。▼がT波・U波に付いていたら、見ながら設定を変える(すぐ効く)。
     心電図の印: ▼ = R波として数えた山、× = 間隔で除外、○ = 小さい波で除外、△ = しきい値に届かず。
 
@@ -60,6 +62,11 @@ def unit_color(i):
 
 def short_name(device, name):
     return device or name
+
+
+def tab_name(name, n):
+    """上のタブの名前。台数が多いと横に並びきらないので、製造番号の末尾4桁だけにする。"""
+    return name if n <= 3 or len(name) <= 6 else "…" + name[-4:]
 
 
 STYLE = f"""
@@ -170,6 +177,12 @@ def run(args):
 
         def __init__(self, win, i, big):
             self.win, self.i, self.big = win, i, big
+            vitals = win.view == "vitals"
+            self.vitals = vitals
+            # 数字の大きさ。「心拍数・RiRを大きく」では、心拍数とRiRの数字とグラフを大きくする
+            many = not big and len(win.units) >= 4    # 4台以上を並べるときは、画面に収まるよう少し小さく
+            self.hr_size = (96 if big else 44 if many else 64) if vitals else (46 if big else 40)
+            self.rir_size = (52 if big else 24 if many else 34) if vitals else 16
             color = unit_color(i)
             self.color = color
             # 左のカード
@@ -192,13 +205,13 @@ def run(args):
             self.phone = label("", 11, SUB)
             v.addWidget(self.phone)
             hr_row = QtWidgets.QHBoxLayout()
-            self.hr = label("--", 46 if big else 40, TEXT, True)
+            self.hr = label("--", self.hr_size, TEXT, True)
             unit_l = label("bpm", 13, SUB)
             hr_row.addWidget(self.hr)
             hr_row.addWidget(unit_l, 0, QtCore.Qt.AlignBottom)
             hr_row.addStretch(1)
             v.addLayout(hr_row)
-            self.rir = label("RiR --", 16, "#74c0fc", True)
+            self.rir = label("RiR --", self.rir_size, "#74c0fc", True)
             v.addWidget(self.rir)
             chips = QtWidgets.QHBoxLayout()
             chips.setSpacing(6)
@@ -212,9 +225,10 @@ def run(args):
             self.det.setWordWrap(True)
             v.addWidget(self.det)
             v.addStretch(1)
-            v.addWidget(label("クリックで全部に戻る" if big else "クリックでこの台だけを大きく表示", 11, "#5c6773"))
+            if not many:
+                v.addWidget(label("クリックで全部に戻る" if big else "クリックでこの台だけを大きく表示", 11, "#5c6773"))
             self.card.setMinimumWidth(230)
-            self.card.setMaximumWidth(290)
+            self.card.setMaximumWidth(380 if (big and vitals) else 290)
 
             # 心電図
             self.ecg = plot_widget()
@@ -241,8 +255,16 @@ def run(args):
             self.hr_plot = plot_widget()
             self.rir_plot = plot_widget()
             self.rir_plot.setXLink(self.hr_plot)
-            self.hr_curve = self.hr_plot.plot([], [], pen=pg.mkPen("#ff6b6b", width=1.6))
-            self.rir_curve = self.rir_plot.plot([], [], pen=pg.mkPen("#74c0fc", width=1.6), connect="finite")
+            lw = 2.6 if vitals else 1.6
+            self.hr_curve = self.hr_plot.plot([], [], pen=pg.mkPen("#ff6b6b", width=lw))
+            self.rir_curve = self.rir_plot.plot([], [], pen=pg.mkPen("#74c0fc", width=lw), connect="finite")
+            if vitals:
+                # 心電図は細い帯にするので、時間の目盛りは出さない
+                self.ecg.hideAxis("bottom")
+                self.ecg.setMaximumHeight(140 if big else 80)
+                for p in (self.hr_plot, self.rir_plot):
+                    p.getAxis("left").setStyle(tickFont=QtGui.QFont(QtWidgets.QApplication.font().family(), 11))
+                    p.getAxis("bottom").setStyle(tickFont=QtGui.QFont(QtWidgets.QApplication.font().family(), 10))
             self.rir_plot.setYRange(0, 1, padding=0.02)
             self.hr_plot.setTitle("心拍数 [bpm]", color=SUB, size="9pt", justify="left")
             self.rir_plot.setTitle("RiR (横軸は分)", color=SUB, size="9pt", justify="left")
@@ -260,7 +282,8 @@ def run(args):
             self.phone.setText(u["name"] + ("" if connected else "  ・ 切断"))
             hr, rir, q = last.get("hr"), last.get("rir"), last.get("quality")
             self.hr.setText("--" if hr is None else f"{hr:.0f}")
-            recolor(self.hr, TEXT if connected else gray, 46 if self.big else 40, True)
+            recolor(self.hr, TEXT if connected else gray, self.hr_size, True)
+            recolor(self.rir, "#74c0fc" if connected else gray, self.rir_size if rir is not None else min(self.rir_size, 18), True)
             if rir is not None:
                 self.rir.setText(f"RiR {rir:.3f}")
             elif hr is None:
@@ -522,10 +545,14 @@ def run(args):
 
     # ---- ウィンドウ ----
     class Window(QtWidgets.QWidget):
-        def __init__(self, monitor, minutes, ecg_seconds, ip, port):
+        def __init__(self, monitor, minutes, ecg_seconds, ip, port, view=None):
             super().__init__()
             self.monitor, self.minutes, self.ecg_seconds = monitor, minutes, ecg_seconds
             self.mode = 0
+            self.settings = QtCore.QSettings("btrelay", "monitor_app")
+            self.view = view or str(self.settings.value("view", "ecg"))   # ecg = 心電図を大きく、vitals = 心拍数・RiRを大きく
+            if self.view not in ("ecg", "vitals"):
+                self.view = "ecg"
             self.units = []
             self.widgets = []
             self.layout_key = None
@@ -548,6 +575,17 @@ def run(args):
             self.tabs_box.setSpacing(6)
             hb.addLayout(self.tabs_box)
             hb.addStretch(1)
+            # 表示の切り替え(V キーでも切り替わる。次に開いたときも同じ表示で始まる)
+            self.view_btns = {}
+            for key, text in (("ecg", "心電図を大きく"), ("vitals", "心拍数・RiRを大きく")):
+                b = QtWidgets.QPushButton(text)
+                set_prop(b, "seg", "true")
+                set_prop(b, "on", "true" if key == self.view else "false")
+                b.setCursor(QtCore.Qt.PointingHandCursor)
+                b.clicked.connect(lambda _=False, k=key: self.set_view(k))
+                hb.addWidget(b)
+                self.view_btns[key] = b
+            hb.addSpacing(12)
             self.conn = chip("待機中", SUB)
             hb.addWidget(self.conn)
             hb.addWidget(label(f"{ip}:{port}", 12, SUB))
@@ -575,12 +613,22 @@ def run(args):
                 QtGui.QShortcut(QtGui.QKeySequence(str(k)), self, lambda k=k: self.set_mode(k))
             QtGui.QShortcut(QtGui.QKeySequence("Right"), self, lambda: self.set_mode((self.mode + 1) % (len(self.units) + 1)))
             QtGui.QShortcut(QtGui.QKeySequence("Left"), self, lambda: self.set_mode((self.mode - 1) % (len(self.units) + 1)))
+            QtGui.QShortcut(QtGui.QKeySequence("V"), self, lambda: self.set_view("vitals" if self.view == "ecg" else "ecg"))
             self.full()
 
         def current_unit(self):
             if 1 <= self.mode <= len(self.units):
                 return self.units[self.mode - 1]
             return None
+
+        def set_view(self, view):
+            if view != self.view:
+                self.view = view
+                self.settings.setValue("view", view)
+                for k, b in self.view_btns.items():
+                    set_prop(b, "on", "true" if k == view else "false")
+                self.layout_key = None
+                self.full()
 
         def set_mode(self, mode):
             mode = max(0, min(len(self.units), mode))
@@ -594,6 +642,7 @@ def run(args):
             n = len(self.units)
             if self.content is not None:
                 self.body_layout.removeWidget(self.content)
+                self.content.hide()          # 消えるのは次のイベント処理なので、それまで前の画面が残って見えないようにする
                 self.content.deleteLater()
             self.body_layout.removeWidget(self.panel)
             self.panel.hide()
@@ -601,9 +650,10 @@ def run(args):
             while self.tabs_box.count():
                 w = self.tabs_box.takeAt(0).widget()
                 if w:
+                    w.hide()
                     w.deleteLater()
             if n:
-                for m, text in [(0, "全部")] + [(k + 1, f"{k + 1}  {short_name(u['device'], u['name'])}")
+                for m, text in [(0, "全部")] + [(k + 1, f"{k + 1}  {tab_name(short_name(u['device'], u['name']), n)}")
                                                for k, u in enumerate(self.units)]:
                     b = QtWidgets.QPushButton(text)
                     set_prop(b, "tab", "true")
@@ -635,7 +685,36 @@ def run(args):
             g.setContentsMargins(0, 0, 0, 0)
             g.setHorizontalSpacing(10)
             g.setVerticalSpacing(10)
-            if self.mode == 0:
+            if self.view == "vitals" and self.mode == 0:
+                # 全部・心拍数とRiRを大きく: 1台1段(カード | 心拍数 | RiR)、その下に細い心電図
+                for k in range(n):
+                    u = Unit(self, k, big=False)
+                    g.addWidget(u.card, 2 * k, 0, 2, 1)
+                    g.addWidget(u.hr_plot, 2 * k, 1)
+                    g.addWidget(u.rir_plot, 2 * k, 2)
+                    g.addWidget(u.ecg, 2 * k + 1, 1, 1, 2)
+                    g.setRowStretch(2 * k, 4)
+                    g.setRowStretch(2 * k + 1, 1)
+                    self.widgets.append(u)
+                g.setColumnStretch(1, 1)
+                g.setColumnStretch(2, 1)
+            elif self.view == "vitals":
+                # 1台・心拍数とRiRを大きく: 左に大きな数字、右に心拍数とRiRのグラフ、下に細い心電図
+                k = self.mode - 1
+                u = Unit(self, k, big=True)
+                u.set_selected(True)
+                g.addWidget(u.card, 0, 0, 2, 1)
+                g.addWidget(u.hr_plot, 0, 1)
+                g.addWidget(u.rir_plot, 1, 1)
+                g.addWidget(u.ecg, 2, 0, 1, 2)
+                g.setRowStretch(0, 3)
+                g.setRowStretch(1, 3)
+                g.setRowStretch(2, 1)
+                g.setColumnStretch(1, 1)
+                self.widgets.append(u)
+                self.body_layout.addWidget(self.panel)
+                self.panel.show()
+            elif self.mode == 0:
                 # 全部: 1台1行(カード | 心電図 | 心拍数・RiR)
                 for k in range(n):
                     u = Unit(self, k, big=False)
@@ -667,7 +746,7 @@ def run(args):
             self.units = self.monitor.units()
             n = len(self.units)
             self.mode = min(self.mode, n)
-            key = (n, self.mode, tuple(u["key"] for u in self.units))
+            key = (n, self.mode, self.view, tuple(u["key"] for u in self.units))
             if key != self.layout_key:
                 self.layout_key = key
                 self.rebuild()
@@ -695,7 +774,7 @@ def run(args):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     setup_fonts(QtGui, app)
     app.setStyleSheet(STYLE)
-    win = Window(args.monitor, args.minutes, args.ecg_seconds, args.ip, args.port)
+    win = Window(args.monitor, args.minutes, args.ecg_seconds, args.ip, args.port, getattr(args, "view", None))
     return app, win
 
 
@@ -789,6 +868,7 @@ def main():
     ap.add_argument("--minutes", type=float, default=10.0, help="心拍数・RiRのグラフに表示する時間[分](既定10)")
     ap.add_argument("--ecg-seconds", type=float, default=6.0, help="心電図に表示する長さ[秒](既定6)")
     ap.add_argument("--port", type=int, default=core.PORT)
+    ap.add_argument("--view", choices=["ecg", "vitals"], help="始めの表示(ecg = 心電図を大きく、vitals = 心拍数・RiRを大きく)。省くと前回の表示")
     ap.add_argument("--demo", type=int, nargs="?", const=2, default=0, help="作り物のデータで試す(台数。既定2)")
     args = ap.parse_args()
     relay_tls.console_utf8()
