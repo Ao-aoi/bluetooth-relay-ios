@@ -89,7 +89,9 @@ def short_name(device, name):
 
 
 def tab_name(name, n):
-    """上のタブの名前。台数が多いと横に並びきらないので、製造番号の末尾4桁だけにする。"""
+    """上のタブの名前。台数が多いと横に並びきらないので、製造番号の末尾4桁だけにする(5台以上は番号だけ)。"""
+    if n >= 5:
+        return ""
     return name if n <= 3 or len(name) <= 6 else "…" + name[-4:]
 
 
@@ -210,7 +212,7 @@ def run(args):
             vitals = win.view == "vitals"
             self.vitals = vitals
             # 数字の大きさ。「心拍数・RiRを大きく」では、心拍数とRiRの数字とグラフを大きくする
-            many = not big and len(win.units) >= 4    # 4台以上を並べるときは、画面に収まるよう少し小さく
+            many = not big and len(win.units) >= (5 if vitals else 4)    # 多くの台を並べるときは、画面に収まるよう少し小さく
             self.hr_size = (96 if big else 44 if many else 64) if vitals else (46 if big else 40)
             self.rir_size = (52 if big else 24 if many else 34) if vitals else 16
             color = unit_color(i)
@@ -252,7 +254,8 @@ def run(args):
             chips.addStretch(1)
             v.addLayout(chips)
             self.det = label("", 12, WARN)
-            self.det.setWordWrap(True)
+            # 折り返すと、ます目に並べたときに行の高さがそろわなくなるので、4台以上を並べる「心拍数・RiRを大きく」では折り返さない
+            self.det.setWordWrap(big or not vitals or len(win.units) < 4)
             v.addWidget(self.det)
             v.addStretch(1)
             if not many:
@@ -295,7 +298,7 @@ def run(args):
                 for p in (self.hr_plot, self.rir_plot):
                     p.getAxis("left").setStyle(tickFont=QtGui.QFont(QtWidgets.QApplication.font().family(), 11))
                     p.getAxis("bottom").setStyle(tickFont=QtGui.QFont(QtWidgets.QApplication.font().family(), 10))
-            self.rir_plot.setYRange(0, 1, padding=0.02)
+            self.rir_plot.setYRange(0, 0.4, padding=0.02)
             self.hr_plot.setTitle("心拍数 [bpm]", color=SUB, size="9pt", justify="left")
             self.rir_plot.setTitle("RiR (横軸は分)", color=SUB, size="9pt", justify="left")
             self.hr_plot.getAxis("bottom").setStyle(showValues=False)
@@ -351,12 +354,18 @@ def run(args):
                 hi = max(120.0, float(np.nanmax(shown)) if len(shown) else 120.0) + 5
                 self.hr_plot.setYRange(lo, hi, padding=0)
                 fit_ticks(self.hr_plot, lo, hi, (10, 20, 40, 80))
+                # RiRは安静や軽い運動では0.1前後と小さいので、0〜0.4を基本にして、上がったら広げる
+                rshown = rv[(t >= start) & np.isfinite(rv)]
+                rtop = float(np.max(rshown)) if len(rshown) else 0.0
+                self.rir_top = 0.4 if rtop <= 0.32 else min(1.0, math.ceil(rtop * 1.25 * 10) / 10)
             else:
                 self.hr_curve.setData([], [])
                 self.rir_curve.setData([], [])
                 self.hr_plot.setYRange(45, 125, padding=0)
             self.hr_plot.setXRange(start, end, padding=0)
-            fit_ticks(self.rir_plot, 0, 1, (0.2, 0.5, 1.0))
+            top = getattr(self, "rir_top", 0.4)
+            self.rir_plot.setYRange(0, top, padding=0.02)
+            fit_ticks(self.rir_plot, 0, top, (0.1, 0.2, 0.5))
 
         def update_ecg(self, u, now, dt):
             fs = u["fs"]
@@ -736,7 +745,38 @@ def run(args):
             g.setContentsMargins(0, 0, 0, 0)
             g.setHorizontalSpacing(10)
             g.setVerticalSpacing(10)
-            if self.view == "vitals" and self.mode == 0:
+            if self.view == "vitals" and self.mode == 0 and n >= 4:
+                # 全部・心拍数とRiRを大きく(4台以上): 横に長くなりすぎないよう、ます目に並べる。
+                # 4台は横2×縦2、5〜6台は横3×縦2、7台以上は横3で縦に増やす。
+                # 1台ぶんのます目は、左にカード、右に心拍数とRiRのグラフを上下に、下に細い心電図
+                cols = 2 if n == 4 else 3
+                for k in range(n):
+                    u = Unit(self, k, big=False)
+                    cell = QtWidgets.QWidget()
+                    cell.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Ignored)   # ます目を同じ大きさにそろえる
+                    cg = QtWidgets.QGridLayout(cell)
+                    cg.setContentsMargins(0, 0, 0, 0)
+                    cg.setHorizontalSpacing(8)
+                    cg.setVerticalSpacing(6)
+                    u.card.setMinimumWidth(190 if cols == 3 else 230)
+                    u.card.setMaximumWidth(210 if cols == 3 else 250)
+                    cg.addWidget(u.card, 0, 0, 2, 1)
+                    cg.addWidget(u.hr_plot, 0, 1)
+                    cg.addWidget(u.rir_plot, 1, 1)
+                    cg.addWidget(u.ecg, 2, 0, 1, 2)
+                    cg.setRowStretch(0, 3)
+                    cg.setRowStretch(1, 3)
+                    cg.setRowStretch(2, 1)
+                    cg.setColumnStretch(1, 1)
+                    g.addWidget(cell, k // cols, k % cols)
+                    self.widgets.append(u)
+                g.setHorizontalSpacing(16)
+                g.setVerticalSpacing(14)
+                for r in range((n + cols - 1) // cols):
+                    g.setRowStretch(r, 1)
+                for c in range(cols):
+                    g.setColumnStretch(c, 1)
+            elif self.view == "vitals" and self.mode == 0:
                 # 全部・心拍数とRiRを大きく: 1台1段(カード | 心拍数 | RiR)、その下に細い心電図
                 for k in range(n):
                     u = Unit(self, k, big=False)
@@ -836,18 +876,51 @@ def run(args):
 
 
 # ---- 作り物のデータ(--demo) ----
+# 1人ぶんの心拍数とRiRの動き。値は、2026年12月8日の消防学校の消火訓練で測った結果(暫定)に合わせた:
+#   訓練前の心拍数は中央値で約95 bpm、訓練中は100〜115 bpm。そのあいだのRiRは0.05前後でほとんど変わらない。
+#   心拍数がいちばん高い時間帯(中央値で約140 bpm)にだけ、RiRが中央値で約0.18まで上がる(高い人はさらに上がる)。
+# (訓練前の心拍数, 負荷が上がりきったときの心拍数, 訓練前のRiR, 上がりきったときのRiR, 上がり始め[秒], 上がりきるまで[秒])
+DEMO_PROFILES = [
+    (95, 152, 0.05, 0.34, 40, 360),    # RiRがはっきり上がる人
+    (100, 113, 0.045, 0.06, 40, 300),  # 心拍数は上がるが、RiRはほとんど上がらない人
+    (97, 138, 0.05, 0.19, 120, 330),   # 遅れて、中くらいに上がる人(中央値くらい)
+    (104, 115, 0.05, 0.065, 60, 300),  # RiRがほとんど上がらない人
+    (92, 146, 0.06, 0.27, 20, 300),    # 早めに上がる人
+    (99, 118, 0.05, 0.08, 90, 320),    # 少しだけ上がる人
+]
+DEMO_CYCLE = 960     # 16分で1回り(上がる → 高いまま → 下がる → 休む)。デモを長く流しても動き続ける
+DEMO_HOLD_END = 600
+DEMO_RECOVER = 180
+
+
+def demo_level(t, onset, ramp):
+    """負荷の大きさ(0〜1)。t秒のときの、訓練前から上がりきったときまでの割合。"""
+    x = t % DEMO_CYCLE
+    if x < onset:
+        return 0.0
+    if x < DEMO_HOLD_END:
+        a = min(1.0, (x - onset) / ramp)
+        return a * a * (3 - 2 * a)
+    a = min(1.0, (x - DEMO_HOLD_END) / DEMO_RECOVER)
+    return 1.0 - a * a * (3 - 2 * a)
+
+
 class DemoFeeder:
-    """iPhoneの代わりに、作り物の心電図と解析結果を1秒ごとに流す。R波の検出の設定も受け付ける(T波の扱いだけを真似る)。"""
+    """iPhoneの代わりに、作り物の心電図と解析結果を1秒ごとに流す。R波の検出の設定も受け付ける(T波の扱いだけを真似る)。
+    心拍数とRiRは、実際の訓練の測定結果に合わせて、少しずつ上がる人と上がらない人を作る(DEMO_PROFILES)。"""
 
     def __init__(self, monitor, units=2):
         self.monitor = monitor
         self.fs = 250
         self.units = []
+        rng = np.random.default_rng(7)
         for k in range(units):
-            self.units.append(dict(name=["あおいのiPhone", "研究室のiPhone", "隊員3のiPhone", "隊員4のiPhone", "隊員5のiPhone"][k % 5],
-                                   device=f"KK-00{12345678 + 1111111 * k}", hr=68 + 14 * k, t_amp=0.75 if k == 0 else 0.35,
+            prof = DEMO_PROFILES[k % len(DEMO_PROFILES)]
+            self.units.append(dict(name=["あおいのiPhone", "研究室のiPhone", "隊員3のiPhone", "隊員4のiPhone", "隊員5のiPhone", "隊員6のiPhone"][k % 6],
+                                   device=f"KK-00{12345678 + 1111111 * k}", hr=prof[0], prof=prof, t_amp=0.75 if k == 0 else 0.35,
                                    detect=dict(minRR=261.0, threshold=4.0, polarity="up", ampGate=0.0, default=True, dropped=0),
-                                   beats=[], r=[], next_r=1.0))
+                                   beats=[], r=[], next_r=1.0, hr_noise=0.0, rir_noise=0.0,
+                                   rng=np.random.default_rng(int(rng.integers(1 << 30)))))
         self.n = 0
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
@@ -875,13 +948,21 @@ class DemoFeeder:
         n1 = n0 + fs
         t = np.arange(n0, n1) / fs
         for k, u in enumerate(self.units):
+            hr0, hr1, rir0, rir1, onset, ramp = u["prof"]
+            lv = demo_level(n1 / fs, onset, ramp)
+            # ゆっくりした揺らぎ(心拍数は数bpm、RiRは0.01ほど)
+            u["hr_noise"] = 0.97 * u["hr_noise"] + u["rng"].normal(0, 0.35)
+            u["rir_noise"] = 0.97 * u["rir_noise"] + u["rng"].normal(0, 0.0015)
+            u["hr"] = hr0 + (hr1 - hr0) * lv + u["hr_noise"]
+            rir_true = max(0.01, rir0 + (rir1 - rir0) * lv + u["rir_noise"] * (1 + lv))
             y = 40 * np.sin(2 * math.pi * 0.25 * t) + 6 * np.sin(2 * math.pi * 31 * t)
             rr = 60.0 / u["hr"]
+            toff, poff = min(0.3, 0.4 * rr), min(0.16, 0.2 * rr)   # 心拍数が高いと、T波・P波はR波に近づく
             while u["next_r"] < n1 / fs + 1:
                 u["r"].append(u["next_r"])
                 u["next_r"] += rr * (1 + 0.04 * math.sin(u["next_r"] / 7 + k))
             for c in u["r"]:
-                for off, amp, sig in ((-0.16, 60, 0.025), (0.0, 900, 0.011), (0.035, -220, 0.01), (0.3, 900 * u["t_amp"], 0.03)):
+                for off, amp, sig in ((-poff, 60, 0.025), (0.0, 900, 0.011), (0.035, -220, 0.01), (toff, 900 * u["t_amp"], 0.03)):
                     cc = c + off
                     if n0 / fs - 0.3 < cc < n1 / fs + 0.3:
                         y += amp * np.exp(-0.5 * ((t - cc) / sig) ** 2)
@@ -893,8 +974,8 @@ class DemoFeeder:
             peaks = [int(c * fs) for c in recent]
             rejected = []
             for c in recent:
-                g = int((c + 0.3) * fs)
-                if c + 0.3 > n1 / fs - 0.6:
+                g = int((c + toff) * fs)
+                if c + toff > n1 / fs - 0.6:
                     continue
                 if t_rejected:
                     if u["t_amp"] >= 0.5:
@@ -904,13 +985,13 @@ class DemoFeeder:
             peaks.sort()
             if t_rejected and u["t_amp"] >= 0.5 and why == "small":
                 d["dropped"] = d.get("dropped", 0) + 1
-            hr_now = u["hr"] * (1 if t_rejected else 2) + 3 * math.sin(n1 / fs / 9 + k)
+            hr_now = u["hr"] * (1 if t_rejected else 2)
             elapsed = n1 / fs
-            u["beats"].append([elapsed, hr_now, 0.35 + 0.2 * math.sin(elapsed / 40 + k) if elapsed > 30 else None])
+            u["beats"].append([elapsed, hr_now, rir_true if elapsed > 30 else None])
             key = self.monitor.on_message(json.dumps(dict(
                 name=u["name"], device=u["device"], elapsed=elapsed, hr=hr_now,
                 rir=u["beats"][-1][2], validSec=min(elapsed, 120), validSpan=120, quality=0 if k != 1 else 1,
-                state=["安静", "軽い動き", "運動"][k % 3], **{"from": len(u["beats"]) - 1}, beats=[u["beats"][-1]],
+                state="運動" if lv > 0.6 else "軽い動き" if lv > 0.15 else "安静", **{"from": len(u["beats"]) - 1}, beats=[u["beats"][-1]],
                 fs=fs, waveStart=n0, wave=[int(v + 8192) for v in y], peaks=peaks, rejected=rejected, detect=dict(d))))
             self.monitor.attach(key, DemoFeeder.WS(self, k), self.loop)
         self.n = n1
@@ -928,6 +1009,7 @@ def main():
     ap.add_argument("--theme", choices=["dark", "light"], help="配色(dark = 暗い、light = 明るい)。省くと前回の配色")
     ap.add_argument("--view", choices=["ecg", "vitals"], help="始めの表示(ecg = 心電図を大きく、vitals = 心拍数・RiRを大きく)。省くと前回の表示")
     ap.add_argument("--demo", type=int, nargs="?", const=2, default=0, help="作り物のデータで試す(台数。既定2)")
+    ap.add_argument("--demo-from", type=int, default=12, help="作り物のデータを何秒目から見せるか(既定12。240にすると、RiRが上がり始めたところから)")
     args = ap.parse_args()
     relay_tls.console_utf8()
 
@@ -937,7 +1019,7 @@ def main():
     relay_tls.server_context()   # 鍵と証明書が無ければここで作る
     if args.demo:
         feeder = DemoFeeder(monitor, args.demo)
-        feeder.prefill(12)
+        feeder.prefill(args.demo_from)
     else:
         threading.Thread(target=lambda: asyncio.run(core.serve(monitor, args.port)), daemon=True).start()
     try:   # exeをダブルクリックで開いたときは黒い画面が無いので、出せなくても続ける
@@ -951,7 +1033,7 @@ def main():
         timer = QtCore.QTimer(app)   # 配色を切り替えるとウィンドウを作り直すので、アプリに付けておく
 
         def tick():
-            while feeder.n / feeder.fs < 12 + (time.time() - t0):
+            while feeder.n / feeder.fs < args.demo_from + (time.time() - t0):
                 feeder.step()
         timer.timeout.connect(tick)
         timer.start(250)
