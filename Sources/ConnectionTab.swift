@@ -62,6 +62,11 @@ struct ConnectionTab: View {
                 }
                 .disabled(!mirror.running && host.isEmpty)
                 Row("PCとの接続", value: mirror.connected ? "接続中(暗号化)" : "未接続")
+                if mirror.connected && ble.devices.isEmpty {
+                    // 解析結果は心電計のデータがあるときだけ送るので、つながっていてもPCには台が出ない。そのことを伝える
+                    Text("PCとつながりました。心電計をつなぐと、PCに心拍数と心電図が出ます")
+                        .font(.footnote).foregroundColor(.green)
+                }
                 if mirror.mismatch { Text("PCの確認コードが前回と違うため、接続を止めています").foregroundColor(.red) }
             }
         }
