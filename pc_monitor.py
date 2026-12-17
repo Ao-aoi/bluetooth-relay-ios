@@ -21,6 +21,9 @@ R波の検出の設定(T波・U波をR波と数えてしまうとき):
 iPhoneアプリの「接続」タブでこのPCを選び、「PCに解析結果を表示」を始める。
 
 通信: WebSocket(TLSで暗号化、relay_tls.py)、ポート9751。初回はiPhoneに出る確認コードが、ウィンドウのコードと同じか確かめる。
+生データ(iPhoneの「PCへの送信」、ポート9750)もこのプログラムで受け取り、pc_receiver.py と同じ形式で
+relay_日付_時刻.jsonl に保存する。pc_receiver を別に起動する必要はない(起動していれば、生データはそちらが受け取る)。
+注意: iPhoneは心電計のデータがあるときだけ解析結果を送る。心電計をiPhoneにつなぐまでは、つながっていても台は出ない。
 iPhoneは1秒に1回、JSONの文字メッセージを1つ送る。
     name      iPhoneの名前
     device    心電計の製造番号(読めるまでは名前)。1台のiPhoneに複数の心電計をつなぐと、心電計ごとに届く
@@ -44,6 +47,7 @@ import argparse
 import asyncio
 import collections
 import json
+import os
 import socket
 import threading
 import time
@@ -51,6 +55,7 @@ import time
 import relay_tls
 
 PORT = 9751
+RELAY_PORT = 9750     # 生データ(BLEパケットそのまま)の受け口。pc_receiver.py と同じ
 QUALITY = {0: ("良好", "green"), 1: ("注意", "darkorange"), 2: ("不良", "red")}
 STATE_COLORS = {"安静": "green", "軽い動き": "darkorange", "運動": "red"}
 UNIT_COLORS = ["#d62728", "#1f77b4", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b", "#e377c2", "#17becf", "#7f7f7f"]
@@ -140,6 +145,25 @@ class Monitor:
         self.phones = {}
         self.conns = {}          # (iPhone名, 心電計) → (WebSocket, そのイベントループ)。PCからの指示を送るのに使う
         self.lock = threading.Lock()
+        # iPhoneとのつながり。心電計のデータが届く前でも「つながった」ことを画面に出すのに使う
+        self.mirror_links = 0    # 解析結果(9751)でつながっているiPhoneの数
+        self.relay_links = 0     # 生データ(9750)でつながっているiPhoneの数
+        self.relay_count = 0     # 保存した生データの件数
+        self.relay_path = None   # 生データの保存先
+        self.relay_note = ""     # 生データを受け取れないときの理由
+
+    def link_status(self):
+        """待機中の画面に出す、iPhoneとのつながりの説明。"""
+        with self.lock:
+            m, r, c, note = self.mirror_links, self.relay_links, self.relay_count, self.relay_note
+        lines = []
+        if m:
+            lines.append(f"iPhone {m}台とつながりました。心電計をiPhoneにつなぐと、ここに表示されます")
+        if r or c:
+            lines.append(f"生データを受信中({c}件を保存)" if r else f"生データ {c}件を保存しました")
+        if note:
+            lines.append(note)
+        return lines
 
     def attach(self, key, ws, loop):
         with self.lock:
@@ -232,12 +256,74 @@ def local_ip():
         s.close()
 
 
-async def serve(monitor, port, ready=None):
+def parse_relay(msg):
+    """生データ1件を (種類, 心電計の識別子, BLEパケット) に分ける(pc_receiver.py と同じ)。壊れていれば (None, None, None)。"""
+    if not msg:
+        return None, None, None
+    if msg[0] & 0x80:   # 複数台対応の形式
+        if len(msg) < 2 or len(msg) < 2 + msg[1]:
+            return None, None, None
+        n = msg[1]
+        return msg[0] & 0x7F, msg[2:2 + n].decode("utf-8", "replace"), msg[2 + n:]
+    return msg[0], "", msg[1:]   # 旧形式(1台だけのころ)
+
+
+async def serve_relay(monitor, ctx, port=RELAY_PORT):
+    """iPhoneの「PCへの送信」(生データ)を受け取り、pc_receiver.py と同じ形式で保存する。"""
+    import websockets
+    out = None
+
+    async def handler(ws):
+        nonlocal out
+        with monitor.lock:
+            monitor.relay_links += 1
+        try:
+            async for msg in ws:
+                if isinstance(msg, str):
+                    if "buffered=" in msg and not msg.endswith("=0"):
+                        await ws.send("pull")   # ためてあるデータを全部送らせる
+                    continue
+                kind, device, packet = parse_relay(msg)
+                if kind is None:
+                    continue
+                if out is None:
+                    path = os.path.abspath(time.strftime("relay_%Y%m%d_%H%M%S.jsonl"))
+                    out = open(path, "a", encoding="utf-8")
+                    with monitor.lock:
+                        monitor.relay_path = path
+                    print("生データの保存先:", path)
+                out.write(json.dumps({"t": time.time(), "kind": kind, "device": device, "hex": packet.hex()}) + "\n")
+                with monitor.lock:
+                    monitor.relay_count += 1
+                    n = monitor.relay_count
+                if n % 100 == 0:
+                    out.flush()
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            if out:
+                out.flush()
+            with monitor.lock:
+                monitor.relay_links -= 1
+
+    try:
+        server = await websockets.serve(handler, "0.0.0.0", port, ssl=ctx)
+    except OSError:   # pc_receiver が動いている、など
+        with monitor.lock:
+            monitor.relay_note = f"生データ(ポート{port})は別のプログラム(pc_receiverなど)が受け取っています"
+        print(monitor.relay_note)
+        return None
+    return server
+
+
+async def serve(monitor, port, ready=None, relay=True):
     import websockets
 
     async def handler(ws):
         keys = set()   # この接続で届いた (iPhone名, 心電計)。1つの接続に複数の心電計が載る
         loop = asyncio.get_running_loop()
+        with monitor.lock:
+            monitor.mirror_links += 1
         try:
             async for text in ws:
                 if isinstance(text, str):
@@ -248,6 +334,8 @@ async def serve(monitor, port, ready=None):
         except websockets.ConnectionClosed:
             pass
         finally:
+            with monitor.lock:
+                monitor.mirror_links -= 1
             monitor.on_close(keys)
 
     zc = None
@@ -261,12 +349,15 @@ async def serve(monitor, port, ready=None):
     except Exception as e:  # zeroconf が無い、ネットワークが無い、など
         print("PCを探す機能は使えません(IPアドレスの手入力は使えます):", e)
     ctx = relay_tls.server_context()
+    relay_server = await serve_relay(monitor, ctx) if relay else None
     async with websockets.serve(handler, "0.0.0.0", port, ssl=ctx):
         if ready:
             ready.set()
         try:
             await asyncio.Future()
         finally:
+            if relay_server:
+                relay_server.close()
             if zc:
                 await zc.async_close()
 
@@ -431,6 +522,8 @@ class Display:
         if not phones:
             fig.text(0.5, 0.55, "iPhoneからの接続を待っています", ha="center", va="center", fontsize=16)
             fig.text(0.5, 0.40, "確認コード " + relay_tls.code(), ha="center", va="center", fontsize=20)
+            for k, line in enumerate(self.monitor.link_status()):   # iPhoneとつながったが、心電計のデータがまだ無いとき
+                fig.text(0.5, 0.25 - 0.08 * k, line, ha="center", va="center", fontsize=12, color="green")
             return
         n = len(phones)
         W, H = fig.get_size_inches()

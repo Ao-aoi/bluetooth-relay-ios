@@ -739,7 +739,16 @@ def run(args):
                     w.setAlignment(QtCore.Qt.AlignCenter)
                     v.addWidget(w)
                     v.addSpacing(8)
+                    if size == 22:
+                        self.wait_title = w
+                # iPhoneとつながったが心電計のデータがまだ無いとき、その旨をここに出す
+                self.wait_note = label("", 15, GOOD, True)
+                self.wait_note.setAlignment(QtCore.Qt.AlignCenter)
+                self.wait_note.setWordWrap(True)
+                v.addSpacing(8)
+                v.addWidget(self.wait_note)
                 v.addStretch(1)
+                self.update_wait()
                 return
             g = QtWidgets.QGridLayout(self.content)
             g.setContentsMargins(0, 0, 0, 0)
@@ -843,13 +852,26 @@ def run(args):
                 self.rebuild()
             live = sum(1 for u in self.units if u["connected"])
             if n == 0:
-                self.conn.setText("待機中")
+                self.conn.setText("iPhoneと接続中" if self.monitor.mirror_links else "待機中")
+                self.update_wait()
             else:
                 self.conn.setText(f"受信中 {live}/{n}台")
             for w in self.widgets:
                 w.update_info(self.units[w.i])
             if self.mode:
                 self.panel.refresh()
+
+        def update_wait(self):
+            """待機中の画面の、iPhoneとのつながりの説明を書き直す。"""
+            note = getattr(self, "wait_note", None)
+            if note is None or self.units:
+                return
+            try:
+                lines = self.monitor.link_status()
+                note.setText("\n".join(lines))
+                self.wait_title.setText("心電計のデータを待っています" if self.monitor.mirror_links else "iPhoneからの接続を待っています")
+            except RuntimeError:   # 画面を作り直した直後
+                pass
 
         def fast(self):
             now = time.time()

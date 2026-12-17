@@ -20,6 +20,19 @@ final class MirrorClient: NSObject, ObservableObject, URLSessionWebSocketDelegat
     override init() {
         super.init()
         session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        NotificationCenter.default.addObserver(self, selector: #selector(pinsForgotten), name: TLSPin.forgotNotification, object: nil)
+    }
+
+    /// 「登録したPCを消す」の後。確認コードの照合待ちや「コードが違う」を忘れ、接続の記憶(TLS)も捨てて、つなぎ直す。
+    /// こうしないと、アプリを終了するまで確認コードが出ないことがあった。
+    @objc private func pinsForgotten() {
+        pending = nil
+        mismatch = false
+        task?.cancel(); task = nil
+        connected = false
+        session.invalidateAndCancel()
+        session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        if running { connect() }
     }
 
     func start(host: String) {

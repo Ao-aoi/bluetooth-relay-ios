@@ -68,17 +68,7 @@ struct ConnectionTab: View {
         .onReceive(finder.$pcs) { pcs in
             if host.isEmpty, let p = pcs.first { host = p.ip }
         }
-        .alert(item: Binding(get: { relay.pending ?? mirror.pending }, set: { if $0 == nil { relay.pending = nil; mirror.pending = nil } })) { p in
-            Alert(title: Text("確認コード \(p.code)"),
-                  message: Text("PCの画面のコードと同じなら「信頼する」を押してください。違う場合は別のPCです。"),
-                  primaryButton: .default(Text("信頼する")) {
-                      relay.trust(p)
-                      mirror.trust(p)
-                  },
-                  secondaryButton: .cancel(Text("やめる")) {
-                      if TLSPin.pinned(p.host) == nil { relay.stop(); mirror.stop() }
-                  })
-        }
+        // 確認コードの確認は、どのタブを開いていても出るように ContentView(PinAlert)で出す
     }
 
     /// 送信と解析結果の表示を同時に始める。

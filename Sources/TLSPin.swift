@@ -22,12 +22,16 @@ enum TLSPin {
         UserDefaults.standard.set(Array(trusted.union([fingerprint])), forKey: "pins")
     }
 
+    /// 覚えたPCを全部忘れたときの知らせ。PCとの通信(RelayClient・MirrorClient)は、これを受けてつなぎ直す。
+    static let forgotNotification = Notification.Name("TLSPinForgotAll")
+
     /// 覚えたPCを全部忘れる。
     static func forgetAll() {
         for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasPrefix("pin.") {
             UserDefaults.standard.removeObject(forKey: k)
         }
         UserDefaults.standard.removeObject(forKey: "pins")
+        NotificationCenter.default.post(name: forgotNotification, object: nil)
     }
 
     /// 確認コード: 指紋の先頭8文字を XXXX-XXXX の形にしたもの(PC側 relay_tls.code() と同じ)。

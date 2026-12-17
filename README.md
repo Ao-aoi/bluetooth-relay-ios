@@ -31,6 +31,8 @@ iOS 15 以降(iPhone 6s / SE(第1世代) / 7 以降)。Swift Charts での描画
 
 ## PC側
 - 生データを受け取る: `python pc_receiver.py`(`pip install websockets zeroconf`)。ポート9750。
+  `pc_monitor`(新しい画面も前の画面も)も生データを受け取って同じ形式で `relay_日付_時刻.jsonl` に保存するので、表示するPCでは `pc_monitor` 1つを起動すればよい。
+  iPhoneは心電計のデータがあるときだけ解析結果を送るので、心電計をiPhoneにつなぐまでPCの画面には台が出ない(「iPhoneとつながりました」とだけ出る)。
 - iPhoneの解析結果を表示する: `python monitor_app.py`(新しい画面。`pip install websockets zeroconf cryptography PySide6-Essentials pyqtgraph numpy`)。ポート9751。
   iPhoneが無くても `python monitor_app.py --demo` で画面を試せる。前の画面は `python pc_monitor.py`(`pip install websockets zeroconf matplotlib`)。
   iPhoneが計算した心拍数とRiRを、iPhone 1台につき1行で表示する。複数のiPhoneを同時に表示できる。
