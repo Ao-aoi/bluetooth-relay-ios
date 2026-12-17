@@ -112,6 +112,8 @@ final class MirrorClient: NSObject, ObservableObject, URLSessionWebSocketDelegat
     func urlSession(_ s: URLSession, webSocketTask t: URLSessionWebSocketTask, didOpenWithProtocol p: String?) {
         guard t === task else { return }
         connected = true
+        // 心電計がまだ無くても、PCにこのiPhoneの空の枠が出るよう、名前だけ先に知らせる
+        send(["name": AnalysisModel.deviceLabel, "hello": true])
         onOpen?()
     }
 

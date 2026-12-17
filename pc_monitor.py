@@ -151,6 +151,7 @@ class Monitor:
         self.relay_count = 0     # 保存した生データの件数
         self.relay_path = None   # 生データの保存先
         self.relay_note = ""     # 生データを受け取れないときの理由
+        self.empty = {}          # 接続 → iPhone名。つながったが心電計のデータがまだ届いていないiPhone(空の枠を出す)
 
     def link_status(self):
         """待機中の画面に出す、iPhoneとのつながりの説明。"""
@@ -205,12 +206,17 @@ class Monitor:
         aio.run_coroutine_threadsafe(ws.send(text), loop)
         return True
 
-    def on_message(self, text):
+    def on_message(self, text, link=None):
         msg = json.loads(text)
         name = str(msg.get("name") or "iPhone")
         device = str(msg.get("device") or "")
         key = (name, device)
         with self.lock:
+            if msg.get("hello"):   # つながった知らせ(名前だけ)。心電計のデータが届くまで空の枠を出す
+                if link is not None and link in self.empty:
+                    self.empty[link] = name
+                return None
+            self.empty.pop(link, None)
             p = self.phones.get(key)
             if p is None:
                 p = self.phones[key] = Phone(f"{name} / {device}" if device else name)
@@ -226,7 +232,10 @@ class Monitor:
 
     def snapshot(self):
         with self.lock:
-            return [(p.name, list(p.beats), dict(p.last), p.connected) for p in self.phones.values()]
+            out = [(p.name, list(p.beats), dict(p.last), p.connected) for p in self.phones.values()]
+            # 心電計のデータがまだ無いiPhoneは空の枠(古い画面でも同じ)
+            out += [(name, [], {"empty": True}, True) for name in self.empty.values()]
+            return out
 
     def units(self):
         """新しい画面(monitor_app.py)用に、1台ぶんの内容をまとめて写す。"""
@@ -236,13 +245,17 @@ class Monitor:
                 out.append(dict(key=(name, device), name=name, device=device, beats=list(p.beats), last=dict(p.last),
                                 connected=p.connected, wave=list(p.wave), wave_end=p.wave_end, wave_time=p.wave_time,
                                 fs=p.fs, peaks=list(p.peaks), rejected=dict(p.rejected)))
+            # 心電計のデータがまだ無いiPhoneは、製造番号も信号も空の枠にする(後ろに足すので、上の番号はずれない)
+            for k, (link, name) in enumerate(self.empty.items()):
+                out.append(dict(key=("", "empty", id(link)), name=name, device="", beats=[], last={}, connected=True,
+                                wave=[], wave_end=None, wave_time=0.0, fs=130, peaks=[], rejected={}, empty=True))
             return out
 
     def waves(self):
         """心電図を描くのに要る分だけを写す。[(心電図, 最後の通し番号, 届いた時刻, fs, R波, つながっているか)]"""
         with self.lock:
             return [(list(p.wave), p.wave_end, p.wave_time, p.fs, list(p.peaks), p.connected)
-                    for p in self.phones.values()]
+                    for p in self.phones.values()] + [([], None, 0.0, 130, [], True) for _ in self.empty]
 
 
 def local_ip():
@@ -324,10 +337,13 @@ async def serve(monitor, port, ready=None, relay=True):
         loop = asyncio.get_running_loop()
         with monitor.lock:
             monitor.mirror_links += 1
+            monitor.empty[ws] = "iPhone"   # 名前が届くまでは「iPhone」
         try:
             async for text in ws:
                 if isinstance(text, str):
-                    key = monitor.on_message(text)
+                    key = monitor.on_message(text, ws)
+                    if key is None:
+                        continue
                     if key not in keys:
                         monitor.attach(key, ws, loop)
                     keys.add(key)
@@ -336,6 +352,7 @@ async def serve(monitor, port, ready=None, relay=True):
         finally:
             with monitor.lock:
                 monitor.mirror_links -= 1
+                monitor.empty.pop(ws, None)
             monitor.on_close(keys)
 
     zc = None
@@ -541,7 +558,8 @@ class Display:
         x = 0.02
         y = 1 - 0.3 / H
         renderer = fig.canvas.get_renderer()
-        names = [short_name(p[0]) for p in phones]
+        names = ["--" if p[2].get("empty") else short_name(p[0]) for p in phones]   # 心電計がまだ無い枠は製造番号を空に
+        self.empty_rows = {i for i, p in enumerate(phones) if p[2].get("empty")}
         # ボタンが横に収まらないときは、製造番号の末尾6文字だけを出す
         approx = sum(11 * 0.62 * (len(t) + 4) for t in names) + 60
         if approx > fig.bbox.width * 0.95 * 72 / fig.dpi:
@@ -597,6 +615,9 @@ class Display:
                 items.append(("R波 " + detect_summary(d), 9, "darkorange", False))
             if not connected:
                 items.append(("切断", 10, gray, False))
+            if last.get("empty"):   # iPhoneとつながったが、心電計のデータがまだ無い: 空の枠
+                items = [(f"{i + 1}  --", 12, gray, True), ("--", 16, gray, False), (name, 9, gray, False),
+                         ("iPhoneとつながりました", 10, "green", False)]
             self.stack(ax_l, items)
             note = ax.text(0.5, 0.5, "", transform=ax.transAxes, ha="center", va="center", fontsize=11,
                            color=gray, animated=True)
@@ -649,6 +670,9 @@ class Display:
                       (state, 11, STATE_COLORS.get(state, gray) if connected else gray, False)]
             if not connected:
                 items.append(("切断", 11, gray, False))
+            if last.get("empty"):   # 心電計がまだ無いiPhoneの空の枠
+                items = [(f"{row + 1}  --", 14, gray, True), (name, 9, gray, False), ("--", 20, gray, False),
+                         ("RiR --", 13, gray, False), ("信号品質: --", 11, gray, False), ("心電計を待っています", 11, gray, False)]
             self.stack(ax_t, items, highlight=self.mode == row + 1)
 
     # ---- R波の検出の設定(1台を選んでいるとき、下の端) ----
@@ -736,7 +760,8 @@ class Display:
             if wave_end is None:
                 line.set_data([], [])
                 marks.set_data([], [])
-                note.set_text("心電図はまだ届いていません(iPhoneアプリが古いと出ません)")
+                note.set_text("心電計をiPhoneにつなぐと、ここに心電図が出ます" if i in getattr(self, "empty_rows", ())
+                              else "心電図はまだ届いていません(iPhoneアプリが古いと出ません)")
                 continue
             note.set_text("")
             # 右端の位置: 届いた分より ECG_DELAY 秒手前を、時計どおりに進める
@@ -837,7 +862,7 @@ def main():
 
     def tick():
         nonlocal seen, ticks
-        n = len(monitor.phones)
+        n = len(monitor.phones) + len(monitor.empty)   # 心電計がまだ無いiPhoneの空の枠も数える
         if n != seen:                              # 台数が変わったらウィンドウの高さを合わせる
             seen = n
             fig.set_size_inches(12, disp.fig_height(n), forward=True)

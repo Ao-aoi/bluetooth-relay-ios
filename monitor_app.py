@@ -311,7 +311,8 @@ def run(args):
         def update_info(self, u):
             last, connected = u["last"], u["connected"]
             gray = SUB
-            self.name.setText(short_name(u["device"], u["name"]))
+            empty = u.get("empty")   # iPhoneとつながったが、心電計のデータがまだ無い: 製造番号も信号も空の枠
+            self.name.setText("--" if empty else short_name(u["device"], u["name"]))
             self.phone.setText(u["name"] + ("" if connected else "  ・ 切断"))
             hr, rir, q = last.get("hr"), last.get("rir"), last.get("quality")
             self.hr.setText("--" if hr is None else f"{hr:.0f}")
@@ -325,7 +326,7 @@ def run(args):
                 vs, sp = last.get("validSec", 0) or 0, last.get("validSpan", 0) or 0
                 self.rir.setText(f"RiR 準備中 {min(vs, sp):.0f}/{sp:.0f}秒")
             qt, qc = QUALITY.get(q, ("--", gray))
-            st = str(last.get("state", "不明"))
+            st = "心電計を待っています" if empty else str(last.get("state", "不明"))
             sc = STATE_COLORS.get(st, gray) if connected else gray
             if not connected:
                 qc = gray
@@ -377,7 +378,8 @@ def run(args):
                 self.marks.setData([], [])
                 for it in self.rej.values():
                     it.setData([], [])
-                self.note.setText("心電図はまだ届いていません(iPhoneアプリが古いと出ません)")
+                self.note.setText("心電計をiPhoneにつなぐと、ここに心電図が出ます" if u.get("empty")
+                                  else "心電図はまだ届いていません(iPhoneアプリが古いと出ません)")
                 self.note.setPos(-self.win.ecg_seconds / 2, 0)
                 self.ecg.setYRange(-1, 1)
                 return
@@ -713,7 +715,7 @@ def run(args):
                     w.hide()
                     w.deleteLater()
             if n:
-                for m, text in [(0, "全部")] + [(k + 1, f"{k + 1}  {tab_name(short_name(u['device'], u['name']), n)}")
+                for m, text in [(0, "全部")] + [(k + 1, f"{k + 1}  {'--' if u.get('empty') else tab_name(short_name(u['device'], u['name']), n)}")
                                                for k, u in enumerate(self.units)]:
                     b = QtWidgets.QPushButton(text)
                     set_prop(b, "tab", "true")
@@ -850,12 +852,15 @@ def run(args):
             if key != self.layout_key:
                 self.layout_key = key
                 self.rebuild()
-            live = sum(1 for u in self.units if u["connected"])
-            if n == 0:
+            real = [u for u in self.units if not u.get("empty")]
+            live = sum(1 for u in real if u["connected"])
+            if n and not real:   # iPhoneとはつながったが、心電計のデータはまだ無い(空の枠だけ)
+                self.conn.setText("iPhoneと接続中")
+            elif n == 0:
                 self.conn.setText("iPhoneと接続中" if self.monitor.mirror_links else "待機中")
                 self.update_wait()
             else:
-                self.conn.setText(f"受信中 {live}/{n}台")
+                self.conn.setText(f"受信中 {live}/{len(real)}台")
             for w in self.widgets:
                 w.update_info(self.units[w.i])
             if self.mode:
