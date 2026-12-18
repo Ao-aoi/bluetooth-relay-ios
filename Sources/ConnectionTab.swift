@@ -128,6 +128,7 @@ struct DeviceSection: View {
             DisclosureGroup("心電図", isExpanded: $showWave) {
                 WaveView(store: model.waveStore, length: AnalysisModel.waveLength)
             }
+            DetectControls(model: model)
             Row("心電図の受信パケット数", value: "\(device.counts[0x01] ?? 0)")
             Row("心電図の欠落パケット数", value: "\(model.lostPackets)")
             Row("ジャイロセンサーの受信パケット数", value: "\(device.counts[0x02] ?? 0)")
@@ -147,6 +148,72 @@ struct DevicePicker: View {
                 ForEach(ble.devices) { d in Text(d.serial.isEmpty ? d.name : d.serial).tag(Optional(d.id)) }
             }
             .pickerStyle(.segmented)
+        }
+    }
+}
+
+/// R波の検出の設定。上の心電図の▼を見ながら変えると、その後に見つかるR波から効く(この心電計だけ)。
+/// PCの画面からも同じ設定を変えられる。
+struct DetectControls: View {
+    @ObservedObject var model: AnalysisModel
+    @AppStorage("showDetect") private var open = false
+    @State private var askReanalyze = false
+
+    private func change(_ edit: (inout DetectSettings) -> Void) {
+        var d = model.detect
+        edit(&d)
+        model.setDetect(d)
+    }
+
+    var body: some View {
+        let d = model.detect
+        DisclosureGroup(isExpanded: $open) {
+            Text("▼がT波・U波(R波の後のなだらかな山)に付くときに変えます。変えたらすぐ効きます。")
+                .font(.caption).foregroundColor(.secondary)
+            Stepper(value: Binding(get: { d.minRRSec * 1000 }, set: { v in change { $0.minRRSec = v / 1000 } }),
+                    in: 200...600, step: 20) {
+                VStack(alignment: .leading) {
+                    Text("R波の最短間隔 \(Int((d.minRRSec * 1000).rounded())) ms")
+                    Text("数えられる心拍数は \(Int(d.maxHR)) bpm まで。T波を拾うときは 360〜400 ms に")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+            Stepper(value: Binding(get: { d.ampGate }, set: { v in change { $0.ampGate = (v * 10).rounded() / 10 } }),
+                    in: 0...0.9, step: 0.1) {
+                VStack(alignment: .leading) {
+                    Text(d.ampGate == 0 ? "小さい波を除く: 切" : "小さい波を除く: R波の \(Int((d.ampGate * 100).rounded()))% 未満")
+                    Text(d.ampGate == 0 ? "T波を拾うときは 50〜60% に" : "除いた山 \(model.droppedSmall)")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+            Stepper(value: Binding(get: { d.threshold }, set: { v in change { $0.threshold = v } }),
+                    in: 1.5...15, step: 0.5) {
+                VStack(alignment: .leading) {
+                    Text("しきい値 \(String(format: "%.1f", d.threshold))")
+                    Text("上げると小さな山を拾いにくくなる(上げすぎるとR波も落とす)")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+            Picker("R波の向き", selection: Binding(get: { d.polarity }, set: { v in change { $0.polarity = v } })) {
+                Text("上").tag(DetectSettings.Polarity.up)
+                Text("下").tag(DetectSettings.Polarity.down)
+                Text("上下とも").tag(DetectSettings.Polarity.both)
+            }
+            .pickerStyle(.segmented)
+            Text("R波が下向きに見えるときは「下」に").font(.caption).foregroundColor(.secondary)
+            Button("既定に戻す") { model.setDetect(DetectSettings()) }
+                .disabled(d.isDefault)
+            Button("この設定で今の記録を最初から解析し直す") { askReanalyze = true }
+        } label: {
+            HStack {
+                Text("R波の検出")
+                Spacer()
+                Text(d.isDefault ? "既定" : "調整中").font(.caption).foregroundColor(d.isDefault ? .secondary : .orange)
+            }
+        }
+        .alert("この心電計の今の記録を、今のR波の検出の設定で最初から解析し直します", isPresented: $askReanalyze) {
+            Button("やり直す") { model.reanalyze(with: model.settings) }
+            Button("やめる", role: .cancel) {}
         }
     }
 }

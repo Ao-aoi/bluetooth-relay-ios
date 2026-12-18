@@ -36,6 +36,46 @@ struct AnalysisSettings: Equatable {
     }
 }
 
+/// R波の検出の設定を、心電計(製造番号)ごとに覚える。人や電極の付け方で合う値が違うため。
+enum DetectStore {
+    private static let key = "detectSettings"
+
+    static func load(_ id: String) -> DetectSettings? {
+        guard !id.isEmpty, let m = UserDefaults.standard.dictionary(forKey: key) as? [String: Data],
+              let data = m[id], let d = try? JSONDecoder().decode(DetectSettings.self, from: data) else { return nil }
+        return d.clamped()
+    }
+
+    static func save(_ d: DetectSettings, for id: String) {
+        guard !id.isEmpty else { return }
+        var m = UserDefaults.standard.dictionary(forKey: key) as? [String: Data] ?? [:]
+        if d.isDefault { m[id] = nil } else { m[id] = try? JSONEncoder().encode(d) }
+        UserDefaults.standard.set(m, forKey: key)
+    }
+
+    /// PCから届いた設定(一部だけでもよい)を、今の設定に重ねる。
+    static func merge(_ cur: DetectSettings, _ m: [String: Any]) -> DetectSettings {
+        var d = cur
+        if m["reset"] as? Bool == true { d = DetectSettings() }
+        if let v = m["minRR"] as? Double { d.minRRSec = v / 1000 }
+        if let v = m["threshold"] as? Double { d.threshold = v }
+        if let v = m["ampGate"] as? Double { d.ampGate = v }
+        switch m["polarity"] as? String {
+        case "up"?: d.polarity = .up
+        case "down"?: d.polarity = .down
+        case "both"?: d.polarity = .both
+        default: break
+        }
+        return d.clamped()
+    }
+
+    static func json(_ d: DetectSettings, dropped: Int) -> [String: Any] {
+        ["minRR": (d.minRRSec * 1000).rounded(), "threshold": d.threshold,
+         "polarity": ["up", "down", "both"][d.polarity.rawValue], "ampGate": d.ampGate,
+         "default": d.isDefault, "dropped": dropped]
+    }
+}
+
 /// 接続タブに出す心電図の波形(直近5秒)と、その中のR波の位置。
 struct Wave {
     var samples: [Double] = []
@@ -61,10 +101,18 @@ final class AnalysisModel: ObservableObject {
     @Published private(set) var settings: AnalysisSettings
     @Published private(set) var loading: Double? = nil  // 記録を読み込み中なら進み具合(0〜1)
     @Published private(set) var resumedNote = ""         // 前の記録の続きから始めたときの説明
+    @Published private(set) var detect = DetectSettings()  // R波の検出の設定(この心電計の分)
+    @Published private(set) var droppedSmall = 0         // 「小さい波を除く」で捨てた山の数
 
     let recorder: Recorder
     /// PCへ送るときの心電計の識別子(製造番号。読めるまでは名前)。
-    var deviceID = ""
+    /// 変わったら、その心電計で覚えているR波の検出の設定に切り替える(覚えていなければ今の設定を引き継ぐ)。
+    var deviceID = "" {
+        didSet {
+            guard deviceID != oldValue else { return }
+            if let d = DetectStore.load(deviceID) { applyDetect(d) } else if !detect.isDefault { DetectStore.save(detect, for: deviceID) }
+        }
+    }
     private var pending: [(UInt8, Data)] = []   // 読み込み中に届いたパケット
 
     let waveStore = WaveStore()
@@ -83,7 +131,7 @@ final class AnalysisModel: ObservableObject {
     init(tag: String?, mirror: MirrorClient?) {
         let s = AnalysisSettings.load()
         settings = s
-        session = AnalysisModel.makeSession(s)
+        session = AnalysisModel.makeSession(s, DetectSettings())
         self.tag = tag
         self.mirror = mirror
         recorder = Recorder(tag: tag ?? "")
@@ -132,13 +180,29 @@ final class AnalysisModel: ObservableObject {
             "waveStart": waveStart,
             "wave": wave,
             "peaks": Array(peaks),
+            "detect": DetectStore.json(detect, dropped: e.droppedSmall),
         ])
         mirrored = points.count
         waveSent = e.n
     }
 
-    private static func makeSession(_ s: AnalysisSettings) -> EcgSession {
-        EcgSession(ecg: RealtimeECG(hr0: s.hr0, validSpan: s.validSpan, intSpan: s.intSpan, sumrirSpan: s.sumrirSpan))
+    private static func makeSession(_ s: AnalysisSettings, _ d: DetectSettings) -> EcgSession {
+        EcgSession(ecg: RealtimeECG(hr0: s.hr0, validSpan: s.validSpan, intSpan: s.intSpan, sumrirSpan: s.sumrirSpan,
+                                    detect: d))
+    }
+
+    /// R波の検出の設定を変える。測定は続けたまま、この後に見つかるR波から効く(iPhoneの画面とPCの両方から呼ぶ)。
+    func setDetect(_ d: DetectSettings) {
+        let c = d.clamped()
+        guard c != detect else { return }
+        applyDetect(c)
+        DetectStore.save(c, for: deviceID)
+        sendMirror()
+    }
+
+    private func applyDetect(_ d: DetectSettings) {
+        detect = d
+        session.ecg.detectSettings = d
     }
 
     /// 心電計から届いたパケット(心電・動き)。記録ファイルに書き、解析に渡す。
@@ -163,7 +227,7 @@ final class AnalysisModel: ObservableObject {
     private func load(_ url: URL, note: String) {
         guard let data = try? Data(contentsOf: url) else { return }
         loading = 0
-        let s = AnalysisModel.makeSession(settings)
+        let s = AnalysisModel.makeSession(settings, detect)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             Recording.replay([UInt8](data), into: s) { p in
                 DispatchQueue.main.async { if self?.loading != nil { self?.loading = p } }
@@ -171,6 +235,7 @@ final class AnalysisModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.session = s
+                s.ecg.detectSettings = self.detect     // 読み込み中に設定が変わっていても、今の設定で続ける
                 self.copied = 0
                 self.points = []
                 self.recorder.resume(url)
@@ -214,6 +279,7 @@ final class AnalysisModel: ObservableObject {
         quality = e.quality()
         state = session.activity.state
         lostPackets = session.lost
+        droppedSmall = e.droppedSmall
         elapsed = Double(e.n) / Double(e.fs)
         sendMirror()
     }
@@ -236,7 +302,7 @@ final class AnalysisModel: ObservableObject {
         guard loading == nil else { return }
         recorder.close()
         resumedNote = ""
-        session = AnalysisModel.makeSession(settings)
+        session = AnalysisModel.makeSession(settings, detect)
         copied = 0
         sincePublish = 0
         points = []
