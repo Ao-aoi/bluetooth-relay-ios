@@ -1,10 +1,10 @@
 """補助の経路(USB・Bluetooth)のテスト。iPhone側の手順を Python で真似て、PC側(side_link)とやりとりする。
 実機は要らない。python test_side_link.py で、最後に ALL OK と出れば通過。"""
 import asyncio, base64, hashlib, json, os, struct, sys, tempfile, plistlib
-os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["HOME"] = tempfile.mkdtemp()
 import relay_tls
+relay_tls.console_utf8()   # Windowsの黒い画面でも日本語を出せるように
 from pathlib import Path
 relay_tls.DIR = Path(os.environ["HOME"]) / ".btrelay"; relay_tls.CERT = relay_tls.DIR/"cert.pem"; relay_tls.KEY = relay_tls.DIR/"key.pem"
 import side_link, pc_monitor
