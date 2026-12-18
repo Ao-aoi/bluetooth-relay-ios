@@ -21,6 +21,9 @@ R波の検出の設定(T波・U波をR波と数えてしまうとき):
 iPhoneアプリの「接続」タブでこのPCを選び、「PCに解析結果を表示」を始める。
 
 通信: WebSocket(TLSで暗号化、relay_tls.py)、ポート9751。初回はiPhoneに出る確認コードが、ウィンドウのコードと同じか確かめる。
+生データ(iPhoneの「PCへの送信」、ポート9750)もこのプログラムで受け取り、pc_receiver.py と同じ形式で
+relay_日付_時刻.jsonl に保存する。pc_receiver を別に起動する必要はない(起動していれば、生データはそちらが受け取る)。
+注意: iPhoneは心電計のデータがあるときだけ解析結果を送る。心電計をiPhoneにつなぐまでは、つながっていても台は出ない。
 iPhoneは1秒に1回、JSONの文字メッセージを1つ送る。
     name      iPhoneの名前
     device    心電計の製造番号(読めるまでは名前)。1台のiPhoneに複数の心電計をつなぐと、心電計ごとに届く
@@ -44,6 +47,7 @@ import argparse
 import asyncio
 import collections
 import json
+import os
 import socket
 import threading
 import time
@@ -51,6 +55,7 @@ import time
 import relay_tls
 
 PORT = 9751
+RELAY_PORT = 9750     # 生データ(BLEパケットそのまま)の受け口。pc_receiver.py と同じ
 QUALITY = {0: ("良好", "green"), 1: ("注意", "darkorange"), 2: ("不良", "red")}
 STATE_COLORS = {"安静": "green", "軽い動き": "darkorange", "運動": "red"}
 UNIT_COLORS = ["#d62728", "#1f77b4", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b", "#e377c2", "#17becf", "#7f7f7f"]
@@ -80,6 +85,7 @@ class Phone:
         self.wave_end = None     # wave の最後のサンプルの次の通し番号(まだ届いていなければ None)
         self.wave_time = 0.0     # wave_end のサンプルが届いた時刻
         self.peaks = collections.deque(maxlen=200)
+        self.rejected = {}       # R波と数えなかった山: 通し番号 → 理由(interval / small / threshold)
         self.sent_detect = None  # PCから送ったR波の検出の設定(iPhoneの返事が届くまで、これを出す)
         self.sent_time = 0.0
 
@@ -105,11 +111,22 @@ class Phone:
     def update(self, msg):
         wave, start = msg.pop("wave", None), msg.pop("waveStart", None)
         peaks = msg.pop("peaks", None) or []
+        rejected = msg.pop("rejected", None)
         if wave is not None and start is not None:
             self.add_wave(int(start), [float(v) for v in wave], int(msg.get("fs") or 250))
             for pk in peaks:
                 if not self.peaks or pk > self.peaks[-1]:
                     self.peaks.append(int(pk))
+            if rejected is not None and self.wave_end is not None:
+                # 直近3秒ぶんは毎回送り直してくるので、その範囲は置き換える
+                cut = self.wave_end - 3 * self.fs
+                old = self.wave_end - len(self.wave)
+                self.rejected = {g: r for g, r in self.rejected.items() if old <= g < cut}
+                for item in rejected:
+                    try:
+                        self.rejected[int(item[0])] = str(item[1])
+                    except (TypeError, ValueError, IndexError):
+                        pass
         new = msg.pop("beats", [])
         i = int(msg.get("from", 0)) - self.base
         if 0 <= i <= len(self.beats):
@@ -128,6 +145,26 @@ class Monitor:
         self.phones = {}
         self.conns = {}          # (iPhone名, 心電計) → (WebSocket, そのイベントループ)。PCからの指示を送るのに使う
         self.lock = threading.Lock()
+        # iPhoneとのつながり。心電計のデータが届く前でも「つながった」ことを画面に出すのに使う
+        self.mirror_links = 0    # 解析結果(9751)でつながっているiPhoneの数
+        self.relay_links = 0     # 生データ(9750)でつながっているiPhoneの数
+        self.relay_count = 0     # 保存した生データの件数
+        self.relay_path = None   # 生データの保存先
+        self.relay_note = ""     # 生データを受け取れないときの理由
+        self.empty = {}          # 接続 → iPhone名。つながったが心電計のデータがまだ届いていないiPhone(空の枠を出す)
+
+    def link_status(self):
+        """待機中の画面に出す、iPhoneとのつながりの説明。"""
+        with self.lock:
+            m, r, c, note = self.mirror_links, self.relay_links, self.relay_count, self.relay_note
+        lines = []
+        if m:
+            lines.append(f"iPhone {m}台とつながりました。心電計をiPhoneにつなぐと、ここに表示されます")
+        if r or c:
+            lines.append(f"生データを受信中({c}件を保存)" if r else f"生データ {c}件を保存しました")
+        if note:
+            lines.append(note)
+        return lines
 
     def attach(self, key, ws, loop):
         with self.lock:
@@ -169,12 +206,17 @@ class Monitor:
         aio.run_coroutine_threadsafe(ws.send(text), loop)
         return True
 
-    def on_message(self, text):
+    def on_message(self, text, link=None):
         msg = json.loads(text)
         name = str(msg.get("name") or "iPhone")
         device = str(msg.get("device") or "")
         key = (name, device)
         with self.lock:
+            if msg.get("hello"):   # つながった知らせ(名前だけ)。心電計のデータが届くまで空の枠を出す
+                if link is not None and link in self.empty:
+                    self.empty[link] = name
+                return None
+            self.empty.pop(link, None)
             p = self.phones.get(key)
             if p is None:
                 p = self.phones[key] = Phone(f"{name} / {device}" if device else name)
@@ -190,13 +232,30 @@ class Monitor:
 
     def snapshot(self):
         with self.lock:
-            return [(p.name, list(p.beats), dict(p.last), p.connected) for p in self.phones.values()]
+            out = [(p.name, list(p.beats), dict(p.last), p.connected) for p in self.phones.values()]
+            # 心電計のデータがまだ無いiPhoneは空の枠(古い画面でも同じ)
+            out += [(name, [], {"empty": True}, True) for name in self.empty.values()]
+            return out
+
+    def units(self):
+        """新しい画面(monitor_app.py)用に、1台ぶんの内容をまとめて写す。"""
+        with self.lock:
+            out = []
+            for (name, device), p in self.phones.items():
+                out.append(dict(key=(name, device), name=name, device=device, beats=list(p.beats), last=dict(p.last),
+                                connected=p.connected, wave=list(p.wave), wave_end=p.wave_end, wave_time=p.wave_time,
+                                fs=p.fs, peaks=list(p.peaks), rejected=dict(p.rejected)))
+            # 心電計のデータがまだ無いiPhoneは、製造番号も信号も空の枠にする(後ろに足すので、上の番号はずれない)
+            for k, (link, name) in enumerate(self.empty.items()):
+                out.append(dict(key=("", "empty", id(link)), name=name, device="", beats=[], last={}, connected=True,
+                                wave=[], wave_end=None, wave_time=0.0, fs=130, peaks=[], rejected={}, empty=True))
+            return out
 
     def waves(self):
         """心電図を描くのに要る分だけを写す。[(心電図, 最後の通し番号, 届いた時刻, fs, R波, つながっているか)]"""
         with self.lock:
             return [(list(p.wave), p.wave_end, p.wave_time, p.fs, list(p.peaks), p.connected)
-                    for p in self.phones.values()]
+                    for p in self.phones.values()] + [([], None, 0.0, 130, [], True) for _ in self.empty]
 
 
 def local_ip():
@@ -210,22 +269,90 @@ def local_ip():
         s.close()
 
 
-async def serve(monitor, port, ready=None):
+def parse_relay(msg):
+    """生データ1件を (種類, 心電計の識別子, BLEパケット) に分ける(pc_receiver.py と同じ)。壊れていれば (None, None, None)。"""
+    if not msg:
+        return None, None, None
+    if msg[0] & 0x80:   # 複数台対応の形式
+        if len(msg) < 2 or len(msg) < 2 + msg[1]:
+            return None, None, None
+        n = msg[1]
+        return msg[0] & 0x7F, msg[2:2 + n].decode("utf-8", "replace"), msg[2 + n:]
+    return msg[0], "", msg[1:]   # 旧形式(1台だけのころ)
+
+
+async def serve_relay(monitor, ctx, port=RELAY_PORT):
+    """iPhoneの「PCへの送信」(生データ)を受け取り、pc_receiver.py と同じ形式で保存する。"""
+    import websockets
+    out = None
+
+    async def handler(ws):
+        nonlocal out
+        with monitor.lock:
+            monitor.relay_links += 1
+        try:
+            async for msg in ws:
+                if isinstance(msg, str):
+                    if "buffered=" in msg and not msg.endswith("=0"):
+                        await ws.send("pull")   # ためてあるデータを全部送らせる
+                    continue
+                kind, device, packet = parse_relay(msg)
+                if kind is None:
+                    continue
+                if out is None:
+                    path = os.path.abspath(time.strftime("relay_%Y%m%d_%H%M%S.jsonl"))
+                    out = open(path, "a", encoding="utf-8")
+                    with monitor.lock:
+                        monitor.relay_path = path
+                    print("生データの保存先:", path)
+                out.write(json.dumps({"t": time.time(), "kind": kind, "device": device, "hex": packet.hex()}) + "\n")
+                with monitor.lock:
+                    monitor.relay_count += 1
+                    n = monitor.relay_count
+                if n % 100 == 0:
+                    out.flush()
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            if out:
+                out.flush()
+            with monitor.lock:
+                monitor.relay_links -= 1
+
+    try:
+        server = await websockets.serve(handler, "0.0.0.0", port, ssl=ctx)
+    except OSError:   # pc_receiver が動いている、など
+        with monitor.lock:
+            monitor.relay_note = f"生データ(ポート{port})は別のプログラム(pc_receiverなど)が受け取っています"
+        print(monitor.relay_note)
+        return None
+    return server
+
+
+async def serve(monitor, port, ready=None, relay=True):
     import websockets
 
     async def handler(ws):
         keys = set()   # この接続で届いた (iPhone名, 心電計)。1つの接続に複数の心電計が載る
         loop = asyncio.get_running_loop()
+        with monitor.lock:
+            monitor.mirror_links += 1
+            monitor.empty[ws] = "iPhone"   # 名前が届くまでは「iPhone」
         try:
             async for text in ws:
                 if isinstance(text, str):
-                    key = monitor.on_message(text)
+                    key = monitor.on_message(text, ws)
+                    if key is None:
+                        continue
                     if key not in keys:
                         monitor.attach(key, ws, loop)
                     keys.add(key)
         except websockets.ConnectionClosed:
             pass
         finally:
+            with monitor.lock:
+                monitor.mirror_links -= 1
+                monitor.empty.pop(ws, None)
             monitor.on_close(keys)
 
     zc = None
@@ -239,19 +366,40 @@ async def serve(monitor, port, ready=None):
     except Exception as e:  # zeroconf が無い、ネットワークが無い、など
         print("PCを探す機能は使えません(IPアドレスの手入力は使えます):", e)
     ctx = relay_tls.server_context()
+    relay_server = await serve_relay(monitor, ctx) if relay else None
     async with websockets.serve(handler, "0.0.0.0", port, ssl=ctx):
         if ready:
             ready.set()
         try:
             await asyncio.Future()
         finally:
+            if relay_server:
+                relay_server.close()
             if zc:
                 await zc.async_close()
 
 
+def serial_of(device):
+    """心電計の識別子から、製造番号だけを取り出す。
+    kokologは「FW01.01 / SNMD990318 / Mode.. / Mem100 / Bat92」のような複数行で届くので、SNの後ろ(MD990318)だけにする。
+    SNが無ければ、改行や読めない文字を除いて1行にする。"""
+    import re
+    m = re.search(r"SN\s*([A-Za-z0-9-]+)", device)
+    if m:
+        return m.group(1)
+    return " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", device).split())
+
+
+def full_device(device):
+    """カーソルを合わせたときに出す、心電計の識別子そのもの(読めない文字だけ除く)。"""
+    import re
+    lines = [" ".join(re.sub(r"[\x00-\x1f\x7f\ufffd]", " ", ln).split()) for ln in device.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
 def short_name(name):
     """切り替えボタンに出す短い名前。製造番号があればそれを出す。"""
-    return name.split(" / ", 1)[1] if " / " in name else name
+    return serial_of(name.split(" / ", 1)[1]) if " / " in name else name
 
 
 def detect_summary(d):
@@ -409,6 +557,8 @@ class Display:
         if not phones:
             fig.text(0.5, 0.55, "iPhoneからの接続を待っています", ha="center", va="center", fontsize=16)
             fig.text(0.5, 0.40, "確認コード " + relay_tls.code(), ha="center", va="center", fontsize=20)
+            for k, line in enumerate(self.monitor.link_status()):   # iPhoneとつながったが、心電計のデータがまだ無いとき
+                fig.text(0.5, 0.25 - 0.08 * k, line, ha="center", va="center", fontsize=12, color="green")
             return
         n = len(phones)
         W, H = fig.get_size_inches()
@@ -426,7 +576,8 @@ class Display:
         x = 0.02
         y = 1 - 0.3 / H
         renderer = fig.canvas.get_renderer()
-        names = [short_name(p[0]) for p in phones]
+        names = ["--" if p[2].get("empty") else short_name(p[0]) for p in phones]   # 心電計がまだ無い枠は製造番号を空に
+        self.empty_rows = {i for i, p in enumerate(phones) if p[2].get("empty")}
         # ボタンが横に収まらないときは、製造番号の末尾6文字だけを出す
         approx = sum(11 * 0.62 * (len(t) + 4) for t in names) + 60
         if approx > fig.bbox.width * 0.95 * 72 / fig.dpi:
@@ -482,6 +633,9 @@ class Display:
                 items.append(("R波 " + detect_summary(d), 9, "darkorange", False))
             if not connected:
                 items.append(("切断", 10, gray, False))
+            if last.get("empty"):   # iPhoneとつながったが、心電計のデータがまだ無い: 空の枠
+                items = [(f"{i + 1}  --", 12, gray, True), ("--", 16, gray, False), (name, 9, gray, False),
+                         ("iPhoneとつながりました", 10, "green", False)]
             self.stack(ax_l, items)
             note = ax.text(0.5, 0.5, "", transform=ax.transAxes, ha="center", va="center", fontsize=11,
                            color=gray, animated=True)
@@ -534,6 +688,9 @@ class Display:
                       (state, 11, STATE_COLORS.get(state, gray) if connected else gray, False)]
             if not connected:
                 items.append(("切断", 11, gray, False))
+            if last.get("empty"):   # 心電計がまだ無いiPhoneの空の枠
+                items = [(f"{row + 1}  --", 14, gray, True), (name, 9, gray, False), ("--", 20, gray, False),
+                         ("RiR --", 13, gray, False), ("信号品質: --", 11, gray, False), ("心電計を待っています", 11, gray, False)]
             self.stack(ax_t, items, highlight=self.mode == row + 1)
 
     # ---- R波の検出の設定(1台を選んでいるとき、下の端) ----
@@ -621,7 +778,8 @@ class Display:
             if wave_end is None:
                 line.set_data([], [])
                 marks.set_data([], [])
-                note.set_text("心電図はまだ届いていません(iPhoneアプリが古いと出ません)")
+                note.set_text("心電計をiPhoneにつなぐと、ここに心電図が出ます" if i in getattr(self, "empty_rows", ())
+                              else "心電図はまだ届いていません(iPhoneアプリが古いと出ません)")
                 continue
             note.set_text("")
             # 右端の位置: 届いた分より ECG_DELAY 秒手前を、時計どおりに進める
@@ -722,7 +880,7 @@ def main():
 
     def tick():
         nonlocal seen, ticks
-        n = len(monitor.phones)
+        n = len(monitor.phones) + len(monitor.empty)   # 心電計がまだ無いiPhoneの空の枠も数える
         if n != seen:                              # 台数が変わったらウィンドウの高さを合わせる
             seen = n
             fig.set_size_inches(12, disp.fig_height(n), forward=True)

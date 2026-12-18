@@ -81,6 +81,7 @@ struct Wave {
     var samples: [Double] = []
     var filtered: [Double] = [] // 前処理後(5点移動平均+5〜25Hz帯域通過)。samples と右端をそろえる
     var peaks: [Int] = []       // samples の中の位置
+    var rejected: [(Int, RejectReason)] = []   // R波と数えなかった山(samples の中の位置と理由)
 }
 
 /// 波形は0.2秒ごとに変わるので、1秒ごとに変わる解析結果とは別に持つ。
@@ -126,6 +127,7 @@ final class AnalysisModel: ObservableObject {
     private var session: EcgSession
     private var copied = 0          // points へ写し終えた拍の数
     private var sincePublish = 0    // 前回の画面更新から受け取った心電パケットの数
+    private var rejectedCache: [(Int, RejectReason)] = []   // R波と数えなかった山(1秒に1回まとめて求める)
 
     /// tag: 記録ファイル名に入れる心電計の名前。mirror: 解析結果を送るPC(全台で1つを共有)。
     init(tag: String?, mirror: MirrorClient?) {
@@ -164,6 +166,7 @@ final class AnalysisModel: ObservableObject {
         let waveStart = max(waveSent, e.n - e.adc.count)
         let wave = e.adc.suffix(e.n - waveStart).map { Int($0) }
         let peaks = e.kept.suffix(20).filter { $0 >= e.n - 3 * e.fs }
+        let rejected = e.rejectedPeaks(since: e.n - 3 * e.fs).map { [$0.sample, $0.reason.rawValue] as [Any] }
         mirror.send([
             "name": AnalysisModel.deviceLabel,
             "device": deviceID,
@@ -181,6 +184,7 @@ final class AnalysisModel: ObservableObject {
             "wave": wave,
             "peaks": Array(peaks),
             "detect": DetectStore.json(detect, dropped: e.droppedSmall),
+            "rejected": rejected,
         ])
         mirrored = points.count
         waveSent = e.n
@@ -254,7 +258,9 @@ final class AnalysisModel: ObservableObject {
         let e = session.ecg
         let a = e.adc.suffix(AnalysisModel.waveLength)
         let first = e.n - a.count       // a の先頭の通し番号
-        waveStore.wave = Wave(samples: Array(a), filtered: Array(e.f.suffix(a.count)), peaks: e.kept.suffix(40).map { $0 - first }.filter { $0 >= 0 })
+        waveStore.wave = Wave(samples: Array(a), filtered: Array(e.f.suffix(a.count)),
+                              peaks: e.kept.suffix(40).map { $0 - first }.filter { $0 >= 0 },
+                              rejected: rejectedCache.map { ($0.0 - first, $0.1) }.filter { $0.0 >= 0 })
         sincePublish += 1
         if sincePublish >= 5 { publish() }      // 心電パケットは0.2秒ごとなので、5個で1秒
     }
@@ -280,6 +286,7 @@ final class AnalysisModel: ObservableObject {
         state = session.activity.state
         lostPackets = session.lost
         droppedSmall = e.droppedSmall
+        rejectedCache = e.rejectedPeaks(since: e.n - AnalysisModel.waveLength).map { ($0.sample, $0.reason) }
         elapsed = Double(e.n) / Double(e.fs)
         sendMirror()
     }
