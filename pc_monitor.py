@@ -379,9 +379,27 @@ async def serve(monitor, port, ready=None, relay=True):
                 await zc.async_close()
 
 
+def serial_of(device):
+    """心電計の識別子から、製造番号だけを取り出す。
+    kokologは「FW01.01 / SNMD990318 / Mode.. / Mem100 / Bat92」のような複数行で届くので、SNの後ろ(MD990318)だけにする。
+    SNが無ければ、改行や読めない文字を除いて1行にする。"""
+    import re
+    m = re.search(r"SN\s*([A-Za-z0-9-]+)", device)
+    if m:
+        return m.group(1)
+    return " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", device).split())
+
+
+def full_device(device):
+    """カーソルを合わせたときに出す、心電計の識別子そのもの(読めない文字だけ除く)。"""
+    import re
+    lines = [" ".join(re.sub(r"[\x00-\x1f\x7f\ufffd]", " ", ln).split()) for ln in device.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
 def short_name(name):
     """切り替えボタンに出す短い名前。製造番号があればそれを出す。"""
-    return name.split(" / ", 1)[1] if " / " in name else name
+    return serial_of(name.split(" / ", 1)[1]) if " / " in name else name
 
 
 def detect_summary(d):

@@ -85,7 +85,8 @@ def unit_color(i):
 
 
 def short_name(device, name):
-    return device or name
+    """画面に出す心電計の名前。製造番号(例 MD990318)だけにする。長い元の名前はカーソルを合わせると出る。"""
+    return core.serial_of(device) if device else name
 
 
 def tab_name(name, n):
@@ -313,6 +314,9 @@ def run(args):
             gray = SUB
             empty = u.get("empty")   # iPhoneとつながったが、心電計のデータがまだ無い: 製造番号も信号も空の枠
             self.name.setText("--" if empty else short_name(u["device"], u["name"]))
+            tip = "" if empty else core.full_device(u["device"])
+            if self.name.toolTip() != tip:
+                self.name.setToolTip(tip)
             self.phone.setText(u["name"] + ("" if connected else "  ・ 切断"))
             hr, rir, q = last.get("hr"), last.get("rir"), last.get("quality")
             self.hr.setText("--" if hr is None else f"{hr:.0f}")
@@ -718,6 +722,8 @@ def run(args):
                 for m, text in [(0, "全部")] + [(k + 1, f"{k + 1}  {'--' if u.get('empty') else tab_name(short_name(u['device'], u['name']), n)}")
                                                for k, u in enumerate(self.units)]:
                     b = QtWidgets.QPushButton(text)
+                    if m and self.units[m - 1]["device"]:
+                        b.setToolTip(core.full_device(self.units[m - 1]["device"]))   # 長い元の名前
                     set_prop(b, "tab", "true")
                     set_prop(b, "on", "true" if m == self.mode else "false")
                     if m:
