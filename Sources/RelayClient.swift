@@ -1,7 +1,9 @@
 import Foundation
 
 /// PCへ WebSocket(wss://<PC>:9750、TLSで暗号化)でBLEパケットをそのまま送る。
-/// 形式: 1バイトの種類(0x01=心電, 0x02=動き, 0x03=5秒ごと) + BLEパケット。
+/// 形式(複数台対応): 1バイトの種類(0x80 + 0x01=心電 / 0x02=動き / 0x03=5秒ごと)
+///   + 1バイトの識別子の長さ L + 識別子(製造番号, UTF-8, L バイト) + BLEパケット。
+/// 旧形式(1バイトの種類 0x01〜0x03 + BLEパケット)とは、先頭バイトの最上位ビットで区別できる。
 /// PCにつながっていない間はためておき、PCが文字メッセージ "pull" を送ってきたら全部送る。
 final class RelayClient: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     @Published var running = false
@@ -108,8 +110,9 @@ final class RelayClient: NSObject, ObservableObject, URLSessionWebSocketDelegate
         if t === task { dropped() }
     }
 
-    func send(kind: UInt8, packet: Data) {
-        var m = Data([kind]); m.append(packet)
+    func send(kind: UInt8, device: String, packet: Data) {
+        let id = Data(device.utf8.prefix(255))
+        var m = Data([0x80 | kind, UInt8(id.count)]); m.append(id); m.append(packet)
         if connected, !flushing, let t = task {
             t.send(.data(m)) { [weak self] err in
                 guard let self else { return }

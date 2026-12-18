@@ -17,6 +17,22 @@ CERT = DIR / "cert.pem"
 KEY = DIR / "key.pem"
 
 
+def console_utf8():
+    """Windowsの黒い画面(コンソール)で日本語が化けないよう、出力をUTF-8にそろえる。"""
+    import sys
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        except Exception:
+            pass
+    for f in (sys.stdout, sys.stderr):
+        try:
+            f.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def _make_cert():
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization

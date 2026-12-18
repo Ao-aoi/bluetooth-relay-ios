@@ -62,12 +62,16 @@ final class AnalysisModel: ObservableObject {
     @Published private(set) var loading: Double? = nil  // 記録を読み込み中なら進み具合(0〜1)
     @Published private(set) var resumedNote = ""         // 前の記録の続きから始めたときの説明
 
-    let recorder = Recorder()
+    let recorder: Recorder
+    /// PCへ送るときの心電計の識別子(製造番号。読めるまでは名前)。
+    var deviceID = ""
     private var pending: [(UInt8, Data)] = []   // 読み込み中に届いたパケット
 
     let waveStore = WaveStore()
-    let mirror = MirrorClient()
+    private let mirror: MirrorClient?
+    private let tag: String?        // 記録ファイル名に入れる心電計の名前(nil なら記録しない)
     private var mirrored = 0        // PCへ送り終えた拍の数
+    private var waveSent = 0        // PCへ送り終えた心電図のサンプル(通し番号)
     private static let mirrorHistory = 3600   // PCにつながったときに送り直す拍の数(最大)
     static let waveLength = 1250    // 250Hz × 5秒
 
@@ -75,16 +79,22 @@ final class AnalysisModel: ObservableObject {
     private var copied = 0          // points へ写し終えた拍の数
     private var sincePublish = 0    // 前回の画面更新から受け取った心電パケットの数
 
-    init() {
+    /// tag: 記録ファイル名に入れる心電計の名前。mirror: 解析結果を送るPC(全台で1つを共有)。
+    init(tag: String?, mirror: MirrorClient?) {
         let s = AnalysisSettings.load()
         settings = s
         session = AnalysisModel.makeSession(s)
-        resumeIfRecent()
-        mirror.onOpen = { [weak self] in
-            guard let self else { return }
-            self.mirrored = max(0, self.points.count - AnalysisModel.mirrorHistory)
-            self.sendMirror()
-        }
+        self.tag = tag
+        self.mirror = mirror
+        recorder = Recorder(tag: tag ?? "")
+        if tag != nil { resumeIfRecent() }
+    }
+
+    /// PCの表示とつながった(つながり直した)。直近の拍をまとめて送り直す。
+    func mirrorOpened() {
+        mirrored = max(0, points.count - AnalysisModel.mirrorHistory)
+        waveSent = 0                // 手元にある直近10秒の心電図を送り直す
+        sendMirror()
     }
 
     /// PCの画面に出す名前。設定で付けていなければ、iPhoneの名前。
@@ -95,12 +105,20 @@ final class AnalysisModel: ObservableObject {
 
     /// 解析結果をPCへ送る。前回送った後に増えた拍だけを付ける。
     /// "from" は beats の先頭が何拍目かを表す。PCはそこから後ろを置き換える。
+    /// 心電図も、前回送った後に届いた分(記録値そのまま、250Hz)を "wave" に付ける。
+    /// "waveStart" は wave の先頭の通し番号、"peaks" は直近3秒のR波の通し番号。
     private func sendMirror() {
-        guard mirror.connected else { return }
+        guard let mirror, mirror.connected, tag != nil else { return }
         let new = points[min(mirrored, points.count)...]
         let beats: [[Any]] = new.map { [$0.t, $0.hr, $0.rir.map { $0 as Any } ?? NSNull()] }
+        let e = session.ecg
+        if waveSent > e.n { waveSent = 0 }      // 解析をやり直した
+        let waveStart = max(waveSent, e.n - e.adc.count)
+        let wave = e.adc.suffix(e.n - waveStart).map { Int($0) }
+        let peaks = e.kept.suffix(20).filter { $0 >= e.n - 3 * e.fs }
         mirror.send([
             "name": AnalysisModel.deviceLabel,
+            "device": deviceID,
             "elapsed": elapsed,
             "hr": heartRate.map { $0 as Any } ?? NSNull(),
             "rir": rir.map { $0 as Any } ?? NSNull(),
@@ -110,8 +128,13 @@ final class AnalysisModel: ObservableObject {
             "state": state.rawValue,
             "from": min(mirrored, points.count),
             "beats": beats,
+            "fs": e.fs,
+            "waveStart": waveStart,
+            "wave": wave,
+            "peaks": Array(peaks),
         ])
         mirrored = points.count
+        waveSent = e.n
     }
 
     private static func makeSession(_ s: AnalysisSettings) -> EcgSession {
@@ -120,6 +143,7 @@ final class AnalysisModel: ObservableObject {
 
     /// 心電計から届いたパケット(心電・動き)。記録ファイルに書き、解析に渡す。
     func receive(kind: UInt8, data: Data) {
+        guard tag != nil else { return }
         if loading != nil { pending.append((kind, data)); return }
         recorder.write(kind: kind, data)
         if kind == 0x01, let p = EcgPacket([UInt8](data)) { onEcg(p) }
@@ -129,7 +153,7 @@ final class AnalysisModel: ObservableObject {
     /// 最後の記録が設定の時間(既定5分)以内なら、その記録を流し直して続きから始める。
     private func resumeIfRecent() {
         let minutes = UserDefaults.standard.object(forKey: "resumeMinutes") as? Double ?? 5
-        guard minutes > 0, let last = RecordStore.list().first,
+        guard minutes > 0, let last = RecordStore.list().first(where: { $0.tag == tag }),
               Date().timeIntervalSince(last.modified) <= minutes * 60 else { return }
         let f = DateFormatter(); f.dateFormat = "H:mm"
         load(last.url, note: "\(f.string(from: last.start)) からの記録の続き")
@@ -220,6 +244,7 @@ final class AnalysisModel: ObservableObject {
         heartRate = nil; rir = nil; validSec = 0; quality = nil
         state = .unknown; lostPackets = 0; elapsed = 0
         mirrored = 0
+        waveSent = 0
         sendMirror()
     }
 }
