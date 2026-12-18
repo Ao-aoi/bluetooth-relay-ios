@@ -28,8 +28,20 @@ final class Device: NSObject, ObservableObject, Identifiable {
     /// PCへ送るときの機器の識別子。製造番号が読めていればそれ、まだなら名前。
     var key: String { serial.isEmpty ? name : serial }
 
+    /// 画面に出す製造番号。読み出し値は「FW01.01 / SNMD990318 / Mode.. / Mem100 / Bat92」のような複数行なので、SNの後ろだけにする。
+    var shortSerial: String {
+        for line in serial.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("SN") {
+                let v = t.dropFirst(2).trimmingCharacters(in: .whitespaces)
+                if !v.isEmpty { return v }
+            }
+        }
+        return serial.components(separatedBy: .newlines).first ?? serial
+    }
+
     /// 画面に出す名前。
-    var label: String { serial.isEmpty ? name : "\(name)(\(serial))" }
+    var label: String { serial.isEmpty ? name : "\(name)(\(shortSerial))" }
 
     /// 記録ファイル名に入れる文字列: "kk" + 識別子の先頭8文字(英数字だけ)。
     /// 心電計の名前(kokologECG)は全台同じで、同じ秒に記録を始めるとファイル名がかぶるため、名前は使わない。

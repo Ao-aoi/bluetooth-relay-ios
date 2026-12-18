@@ -35,10 +35,13 @@ APKは GitHub Actions の「android」の成果物 `BluetoothRelay-apk`。入れ
 
 ## PC側
 - 生データを受け取る: `python pc_receiver.py`(`pip install websockets zeroconf`)。ポート9750。
-- iPhoneの解析結果を表示する: `python pc_monitor.py`(`pip install websockets zeroconf matplotlib`)。ポート9751。
+  `pc_monitor`(新しい画面も前の画面も)も生データを受け取って同じ形式で `relay_日付_時刻.jsonl` に保存するので、表示するPCでは `pc_monitor` 1つを起動すればよい。
+  iPhoneは心電計のデータがあるときだけ解析結果を送るので、心電計をiPhoneにつなぐまでPCの画面には台が出ない(「iPhoneとつながりました」とだけ出る)。
+- iPhoneの解析結果を表示する: `python monitor_app.py`(新しい画面。`pip install websockets zeroconf cryptography PySide6-Essentials pyqtgraph numpy`)。ポート9751。
+  iPhoneが無くても `python monitor_app.py --demo` で画面を試せる。前の画面は `python pc_monitor.py`(`pip install websockets zeroconf matplotlib`)。
   iPhoneが計算した心拍数とRiRを、iPhone 1台につき1行で表示する。複数のiPhoneを同時に表示できる。
   PCでは解析しない。通信の形式は `pc_monitor.py` の先頭に書いてある。
-- Pythonが無いPCでは: GitHub Actions の「pc-monitor-exe」の成果物 `pc-tools-windows` を落として、`pc_monitor.exe` / `pc_receiver.exe` / `pc_ble.exe` を開く。初回はWindowsのファイアウォールの確認が出るので「許可」を押す。
+- Pythonが無いPCでは: GitHub Actions の「pc-monitor-exe」の成果物 `pc-tools-windows` を落として、`pc_monitor.exe`(新しい画面) / `pc_receiver.exe` / `pc_ble.exe` を開く。前の画面は `pc_monitor_classic.exe`。初回はWindowsのファイアウォールの確認が出るので「許可」を押す。
 - 通信は暗号化している(TLS)。PC側の鍵と証明書は初回に自動で作り、ホームフォルダの `.btrelay` に置く(`relay_tls.py`)。
   iPhoneが初めてそのPCにつなぐときは確認コードが出るので、PCの画面(pc_receiver はコンソール、pc_monitor はウィンドウ)のコードと同じなら「信頼する」を押す。
   2回目からは自動でつながる。コードが前回と違うPCにはつながらない。`pip install cryptography` が必要。

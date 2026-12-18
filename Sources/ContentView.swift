@@ -21,11 +21,34 @@ struct ContentView: View {
             SettingsTab(model: model, ble: ble)
                 .tabItem { Label("設定", systemImage: "gearshape") }
         }
+        .modifier(PinAlert(relay: relay, mirror: ble.mirror))
         .preferredColorScheme(appearance == 1 ? .light : appearance == 2 ? .dark : nil)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true   // 使っている間は画面を消さない
             if autoFindPC { finder.search() }
             if autoScanDevice { ble.autoStart() }
+        }
+    }
+}
+
+/// 初めてのPCの確認コードを出す。どのタブを開いていても出るよう、タブ全体に付ける
+/// (接続タブだけに付けていたころは、設定タブで「登録したPCを消す」を押すと出ないことがあった)。
+struct PinAlert: ViewModifier {
+    @ObservedObject var relay: RelayClient
+    @ObservedObject var mirror: MirrorClient
+
+    func body(content: Content) -> some View {
+        content.alert(item: Binding(get: { relay.pending ?? mirror.pending },
+                                    set: { if $0 == nil { relay.pending = nil; mirror.pending = nil } })) { p in
+            Alert(title: Text("確認コード \(p.code)"),
+                  message: Text("PCの画面のコードと同じなら「信頼する」を押してください。違う場合は別のPCです。"),
+                  primaryButton: .default(Text("信頼する")) {
+                      relay.trust(p)
+                      mirror.trust(p)
+                  },
+                  secondaryButton: .cancel(Text("やめる")) {
+                      if TLSPin.pinned(p.host) == nil { relay.stop(); mirror.stop() }
+                  })
         }
     }
 }

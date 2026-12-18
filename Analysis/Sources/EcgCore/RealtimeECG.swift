@@ -36,6 +36,13 @@ public struct DetectSettings: Equatable, Codable {
     }
 
     public var isDefault: Bool { self == DetectSettings() }
+
+    /// よく使う変え方。押すとその項目だけを変える(ほかの項目はそのまま)。
+    public static let presets: [(name: String, apply: (inout DetectSettings) -> Void)] = [
+        ("T波よけ(間隔 380ms)", { $0.minRRSec = 0.38 }),
+        ("T波よけ(小さい波 50%)", { $0.ampGate = 0.5 }),
+        ("R波が下向き", { $0.polarity = .down }),
+    ]
     /// この間隔で数えられる最大の心拍数[bpm]
     public var maxHR: Double { 60.0 / minRRSec }
 }
@@ -66,6 +73,7 @@ public final class RealtimeECG {
     public private(set) var droppedClip = 0
     public private(set) var droppedSmall = 0     // 小さすぎて捨てた山(ampGate)
     var lastGated = -1_000_000_000
+    var gatedPeaks = [Int]()     // 「小さい波を除く」で捨てた山の通し番号(直近の分)
     public private(set) var gaps = 0
     public private(set) var lostSamples = 0
 
@@ -120,6 +128,7 @@ public final class RealtimeECG {
         maHist = [Double](repeating: maHist[3], count: 4)
         lastConf = -1_000_000_000
         lastGated = -1_000_000_000
+        gatedPeaks = []
         cand = []; kept = []; amp = [:]
         lostSamples += missing
     }
@@ -131,12 +140,7 @@ public final class RealtimeECG {
         var mad = median(f.map { abs($0 - med) })
         if mad == 0 { mad = 1.0 }
         let ds = detectSettings
-        let sig: [Double]
-        switch ds.polarity {
-        case .up: sig = f
-        case .down: sig = f.map { -$0 }
-        case .both: sig = f.map { abs($0 - med) }
-        }
+        let sig = detectionSignal(ds.polarity, med)
         let dist = minDistance
         let pk = findPeaks(sig, distance: dist, prominence: mad * ds.threshold)
         let mask = BeatCleaning.clipDropoutMask(adc, margin: Int((0.15 * Double(fs)).rounded(.toNearestOrEven)))
@@ -150,7 +154,12 @@ public final class RealtimeECG {
                 // 基準は直近8個の山のうち大きい方の半分の中央値(途中で設定を入れても、混じったT波に引きずられない)
                 let ref = cand.suffix(8).compactMap { amp[$0] }.sorted()
                 if ref.count >= 4 && abs(f[p]) < ds.ampGate * median(Array(ref[(ref.count / 2)...])) {
-                    if g > lastGated { lastGated = g; droppedSmall += 1 }
+                    if g > lastGated {
+                        lastGated = g
+                        droppedSmall += 1
+                        gatedPeaks.append(g)
+                        if gatedPeaks.count > 64 { gatedPeaks.removeFirst(gatedPeaks.count - 64) }
+                    }
                     continue
                 }
             }
@@ -164,6 +173,48 @@ public final class RealtimeECG {
             new = true
         }
         if new { afterNewPeak() }
+    }
+
+    /// R波を探す波形。向きの設定に合わせて、前処理後の波形を裏返したり、振れの大きさにしたりする。
+    func detectionSignal(_ p: DetectSettings.Polarity, _ med: Double) -> [Double] {
+        switch p {
+        case .up: return f
+        case .down: return f.map { -$0 }
+        case .both: return f.map { abs($0 - med) }
+        }
+    }
+
+    /// 通し番号 since 以降で、R波として数えなかった山とその理由。確定した範囲(末尾 lookahead より前)だけ。
+    /// 表示のための診断で、検出の結果は変えない。
+    public func rejectedPeaks(since: Int) -> [(sample: Int, reason: RejectReason)] {
+        if f.count < fs * 3 { return [] }
+        let ds = detectSettings
+        let med = median(f)
+        var mad = median(f.map { abs($0 - med) })
+        if mad == 0 { mad = 1.0 }
+        let sig = detectionSignal(ds.polarity, med)
+        let lo = max(since, fOff), hi = n - 1 - lookahead
+        if lo > hi { return [] }
+        let d = max(1, fs / 5)
+        let strong = findPeaks(sig, distance: d, prominence: mad * ds.threshold).map { $0 + fOff }
+        let weak = findPeaks(sig, distance: d, prominence: mad * ds.threshold * 0.5)
+        let near = { (list: [Int], g: Int) in list.contains { abs($0 - g) <= 3 } }
+        let accepted = kept.filter { $0 >= lo - 5 }
+        let ref = accepted.suffix(8).compactMap { amp[$0] }
+        let big = ref.isEmpty ? 0 : 0.5 * median(ref)
+        var out = [(sample: Int, reason: RejectReason)]()
+        for p in weak {
+            let g = p + fOff
+            if g < lo || g > hi || near(accepted, g) { continue }
+            if near(gatedPeaks, g) {
+                out.append((g, .small))
+            } else if near(strong, g) {
+                out.append((g, .interval))
+            } else if abs(f[p]) >= big && big > 0 {
+                out.append((g, .threshold))
+            }
+        }
+        return out
     }
 
     /// ②短い偽ピークの除去 → RRI → ③補正 → RiR
@@ -204,6 +255,13 @@ public final class RealtimeECG {
             }
         }
     }
+}
+
+/// R波として数えなかった山の理由(心電図に印を付けて、設定を変えたときに本物のR波を落としていないか見るため)。
+public enum RejectReason: String {
+    case interval    // 直前のR波に近すぎる(最短間隔、または間隔の短すぎる偽ピークの除去)
+    case small       // 「小さい波を除く」で捨てた
+    case threshold   // しきい値に届かなかった(R波と同じくらいの大きさの山だけを挙げる)
 }
 
 /// 信号品質(電極の接触の目安)。

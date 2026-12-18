@@ -1,7 +1,7 @@
 name: pc-monitor-exe
 on:
   push:
-    paths: ['pc_monitor.py', 'fonts/**', 'pc_receiver.py', 'pc_ble.py', 'relay_tls.py', 'pc_icon.ico', '.github/workflows/pc-monitor-exe.yml']
+    paths: ['pc_monitor.py', 'monitor_app.py', 'fonts/**', 'pc_receiver.py', 'pc_ble.py', 'relay_tls.py', 'pc_icon.ico', '.github/workflows/pc-monitor-exe.yml']
   workflow_dispatch:
 jobs:
   build:
@@ -12,10 +12,15 @@ jobs:
         with:
           python-version: '3.12'
       - name: 必要なものを入れる
-        run: pip install websockets zeroconf matplotlib cryptography bleak nuitka
+        run: pip install websockets zeroconf matplotlib cryptography bleak nuitka PySide6-Essentials pyqtgraph numpy
+      - name: 新しい画面を作り物のデータで試す(起動して数秒で閉じる。エラーなら止める)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -c "import subprocess,sys; p=subprocess.Popen([sys.executable,'monitor_app.py','--demo','2']); import time; time.sleep(8); r=p.poll(); p.kill(); sys.exit(0 if r is None else 1)"
       - name: exeを作る(Nuitka。Pythonが入っていないPCでも動く)
         run: |
-          python -m nuitka --onefile --assume-yes-for-downloads --enable-plugin=matplotlib --enable-plugin=tk-inter --include-package=zeroconf --include-package=websockets --include-package=cryptography --include-module=relay_tls --include-data-files=fonts/ipaexg.ttf=fonts/ipaexg.ttf --windows-icon-from-ico=pc_icon.ico --output-dir=dist pc_monitor.py
+          python -m nuitka --onefile --assume-yes-for-downloads --enable-plugin=pyside6 --include-package=pyqtgraph --include-package-data=pyqtgraph --nofollow-import-to=pyqtgraph.opengl,pyqtgraph.examples,pyqtgraph.jupyter,matplotlib,tkinter --include-package=zeroconf --include-package=websockets --include-package=cryptography --include-module=relay_tls --include-module=pc_monitor --include-data-files=fonts/ipaexg.ttf=fonts/ipaexg.ttf --windows-icon-from-ico=pc_icon.ico --windows-console-mode=attach --output-filename=pc_monitor.exe --output-dir=dist monitor_app.py
+          python -m nuitka --onefile --assume-yes-for-downloads --enable-plugin=matplotlib --enable-plugin=tk-inter --include-package=zeroconf --include-package=websockets --include-package=cryptography --include-module=relay_tls --include-data-files=fonts/ipaexg.ttf=fonts/ipaexg.ttf --windows-icon-from-ico=pc_icon.ico --output-filename=pc_monitor_classic.exe --output-dir=dist pc_monitor.py
           python -m nuitka --onefile --assume-yes-for-downloads --include-package=zeroconf --include-package=websockets --include-package=cryptography --include-module=relay_tls --windows-icon-from-ico=pc_icon.ico --output-dir=dist pc_receiver.py
           python -m nuitka --onefile --assume-yes-for-downloads --include-package=bleak --windows-icon-from-ico=pc_icon.ico --output-dir=dist pc_ble.py
       - uses: actions/upload-artifact@v4

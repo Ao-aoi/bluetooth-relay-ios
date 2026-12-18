@@ -10,6 +10,9 @@ final class RelayClient: NSObject, ObservableObject, URLSessionWebSocketDelegate
     @Published var connected = false
     @Published var pending: PendingPC? = nil     // 初めてのPC。確認コードの照合待ち
     @Published var mismatch = false               // 覚えたPCと証明書が違った
+    @Published var attempts = 0                   // つなごうとした回数(つながったら0に戻す)
+    @Published var lastTry: Date? = nil           // 最後につなごうとした時刻
+    @Published var lastError: String? = nil       // うまくいかない理由(画面に出す)
     @Published var bufferedCount = 0
     @Published var sentCount = 0
 
@@ -21,13 +24,40 @@ final class RelayClient: NSObject, ObservableObject, URLSessionWebSocketDelegate
     private var task: URLSessionWebSocketTask?
     private var session: URLSession!
     private var retry: Timer?
+    private var answerTimer: Timer?               // PCから返事が無いまま待ち続けないよう、10秒で区切る
+
+    /// 画面に出す、いまの状態。
+    var statusText: String {
+        if connected { return "接続中(暗号化)" }
+        if !running { return "未接続" }
+        if pending != nil { return "確認コードの照合待ち" }
+        if mismatch { return "止めています" }
+        return attempts <= 1 ? "つないでいます" : "つないでいます(\(attempts)回目)"
+    }
+
+    /// つないでいる最中か(くるくるを出す)。
+    var busy: Bool { running && !connected && pending == nil && !mismatch }
 
     override init() {
         super.init()
         session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        NotificationCenter.default.addObserver(self, selector: #selector(pinsForgotten), name: TLSPin.forgotNotification, object: nil)
+    }
+
+    /// 「登録したPCを消す」の後。確認コードの照合待ちや「コードが違う」を忘れ、接続の記憶(TLS)も捨てて、つなぎ直す。
+    /// こうしないと、アプリを終了するまで確認コードが出ないことがあった。
+    @objc private func pinsForgotten() {
+        pending = nil
+        mismatch = false
+        task?.cancel(); task = nil
+        connected = false
+        session.invalidateAndCancel()
+        session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        if running { connect() }
     }
 
     func start(host: String) {
+        retry?.invalidate()     // 続けて押されても、つなぎ直しのタイマーが重ならないように
         self.host = host
         running = true
         connect()
@@ -39,6 +69,9 @@ final class RelayClient: NSObject, ObservableObject, URLSessionWebSocketDelegate
 
     func stop() {
         running = false
+        attempts = 0
+        lastError = nil
+        answerTimer?.invalidate(); answerTimer = nil
         retry?.invalidate(); retry = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
@@ -46,10 +79,29 @@ final class RelayClient: NSObject, ObservableObject, URLSessionWebSocketDelegate
     }
 
     private func connect() {
-        guard let url = URL(string: "wss://\(host):\(Self.port)") else { return }
-        task = session.webSocketTask(with: url)
-        task?.resume()
-        listen(task)
+        attempts += 1
+        lastTry = Date()
+        guard let url = URL(string: "wss://\(host):\(Self.port)") else {
+            lastError = "IPアドレスの書き方が正しくありません(例 192.168.0.12)"
+            return
+        }
+        let t = session.webSocketTask(with: url)
+        task = t
+        t.resume()
+        listen(t)
+        watchAnswer(t)
+    }
+
+    /// 10秒たってもつながらなければ、あきらめて理由を出す(3秒後にまた試す)。
+    private func watchAnswer(_ t: URLSessionWebSocketTask) {
+        answerTimer?.invalidate()
+        answerTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self, weak t] _ in
+            guard let self, let t, t === self.task, !self.connected, self.pending == nil else { return }
+            self.lastError = LinkError.noAnswer
+            self.task = nil
+            self.flushing = false
+            t.cancel()
+        }
     }
 
     private func listen(_ t: URLSessionWebSocketTask?) {
@@ -66,6 +118,7 @@ final class RelayClient: NSObject, ObservableObject, URLSessionWebSocketDelegate
     }
 
     private func dropped() {
+        if connected { lastError = LinkError.lost }
         task = nil
         connected = false
         flushing = false
@@ -97,7 +150,11 @@ final class RelayClient: NSObject, ObservableObject, URLSessionWebSocketDelegate
     }
 
     func urlSession(_ s: URLSession, webSocketTask t: URLSessionWebSocketTask, didOpenWithProtocol p: String?) {
+        guard t === task else { return }
         connected = true
+        attempts = 0
+        lastError = nil
+        answerTimer?.invalidate(); answerTimer = nil
         t.send(.string("hello buffered=\(buffer.count)")) { _ in }
     }
 
@@ -107,7 +164,9 @@ final class RelayClient: NSObject, ObservableObject, URLSessionWebSocketDelegate
     }
 
     func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError e: Error?) {
-        if t === task { dropped() }
+        guard t === task else { return }
+        if let e, pending == nil, !mismatch, let why = LinkError.describe(e) { lastError = why }
+        dropped()
     }
 
     func send(kind: UInt8, device: String, packet: Data) {
