@@ -38,16 +38,26 @@ struct PinAlert: ViewModifier {
     @ObservedObject var mirror: MirrorClient
 
     func body(content: Content) -> some View {
-        content.alert(item: Binding(get: { relay.pending ?? mirror.pending },
-                                    set: { if $0 == nil { relay.pending = nil; mirror.pending = nil } })) { p in
-            Alert(title: Text("確認コード \(p.code)"),
+        content.alert(item: Binding(get: { relay.pending ?? mirror.pending ?? mirror.sidePending },
+                                    set: { if $0 == nil { relay.pending = nil; mirror.pending = nil; mirror.sidePending = nil } })) { p in
+            // USB・Bluetoothでつないだときは、host が経路の名前になる
+            let side = SecureChannel.labels.contains(p.host)
+            return Alert(title: Text(side ? "確認コード \(p.code)(\(p.host))" : "確認コード \(p.code)"),
                   message: Text("PCの画面のコードと同じなら「信頼する」を押してください。違う場合は別のPCです。"),
                   primaryButton: .default(Text("信頼する")) {
-                      relay.trust(p)
-                      mirror.trust(p)
+                      if side {
+                          mirror.trustSide(p)
+                      } else {
+                          relay.trust(p)
+                          mirror.trust(p)
+                      }
                   },
                   secondaryButton: .cancel(Text("やめる")) {
-                      if TLSPin.pinned(p.host) == nil { relay.stop(); mirror.stop() }
+                      if side {
+                          mirror.rejectSide(p)
+                      } else if TLSPin.pinned(p.host) == nil {
+                          relay.stop(); mirror.stop()
+                      }
                   })
         }
     }

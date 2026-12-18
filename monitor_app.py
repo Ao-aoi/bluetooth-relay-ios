@@ -860,13 +860,15 @@ def run(args):
                 self.rebuild()
             real = [u for u in self.units if not u.get("empty")]
             live = sum(1 for u in real if u["connected"])
+            via = self.monitor.route_note()   # USB・Bluetoothでつながっている分(Wi-Fiだけなら空)
+            via = f"  ({via})" if via else ""
             if n and not real:   # iPhoneとはつながったが、心電計のデータはまだ無い(空の枠だけ)
-                self.conn.setText("iPhoneと接続中")
+                self.conn.setText("iPhoneと接続中" + via)
             elif n == 0:
-                self.conn.setText("iPhoneと接続中" if self.monitor.mirror_links else "待機中")
+                self.conn.setText("iPhoneと接続中" + via if self.monitor.mirror_links else "待機中")
                 self.update_wait()
             else:
-                self.conn.setText(f"受信中 {live}/{len(real)}台")
+                self.conn.setText(f"受信中 {live}/{len(real)}台" + via)
             for w in self.widgets:
                 w.update_info(self.units[w.i])
             if self.mode:
