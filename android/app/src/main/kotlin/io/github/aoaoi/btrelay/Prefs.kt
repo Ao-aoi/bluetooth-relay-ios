@@ -52,7 +52,10 @@ class Prefs(private val ctx: Context) {
             val s = deviceLabelSetting.trim()
             if (s.isNotEmpty()) return s
             val n = try { Settings.Global.getString(ctx.contentResolver, "device_name") } catch (_: Exception) { null }
-            return if (!n.isNullOrBlank()) n else Build.MODEL
+            if (!n.isNullOrBlank()) return n
+            // 名前を付けていない同じ機種(FTJ152C など)が2台あってもPCで区別できるよう、端末ごとの番号の末尾4文字を足す
+            val id = try { Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID) } catch (_: Exception) { null }
+            return if (id.isNullOrBlank()) Build.MODEL else "${Build.MODEL} ${id.takeLast(4).uppercase()}"
         }
 
     var lastHost: String

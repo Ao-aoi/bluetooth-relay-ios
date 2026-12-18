@@ -120,6 +120,9 @@ class DeviceAnalysis(private val settings: AnalysisSettings, folder: File, tag: 
         for (i in adc.size - (e.n - waveStart) until adc.size) wave.put(adc[i].toInt())
         val peaks = JSONArray()
         for (p in e.kept.takeLast(20)) if (p >= e.n - 3 * e.fs) peaks.put(p)
+        // R波と数えなかった山(PCの心電図に印を付ける。iPhone版と同じ形 [通し番号, 理由])
+        val rejected = JSONArray()
+        for ((g, why) in e.rejectedPeaks(e.n - 3 * e.fs)) rejected.put(JSONArray().put(g).put(why.key))
         val o = JSONObject()
             .put("name", name)
             .put("device", deviceID)
@@ -137,6 +140,7 @@ class DeviceAnalysis(private val settings: AnalysisSettings, folder: File, tag: 
             .put("wave", wave)
             .put("peaks", peaks)
             .put("detect", DetectJson.of(detect, e.droppedSmall))
+            .put("rejected", rejected)
         mirrored = beats.size
         waveSent = e.n
         return o.toString()

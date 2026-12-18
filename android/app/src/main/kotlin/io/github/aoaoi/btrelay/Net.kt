@@ -242,9 +242,13 @@ class RelayLink(handler: Handler, prefs: Prefs, wifi: WifiBinder, onChanged: () 
 /** 解析結果の表示(pc_monitor.py、ポート9751)。1秒に1回、心電計ごとにJSONを1つ送る。 */
 class MirrorLink(
     handler: Handler, prefs: Prefs, wifi: WifiBinder, onChanged: () -> Unit, private val onOpen: () -> Unit,
-    private val onCommand: (JSONObject) -> Unit,
+    private val onCommand: (JSONObject) -> Unit, private val label: () -> String,
 ) : WsLink(9751, handler, prefs, wifi, onChanged) {
-    override fun opened(w: WebSocket) = onOpen()
+    override fun opened(w: WebSocket) {
+        // 心電計がまだ無くても、PCにこのスマホの空の枠が出るよう、名前だけ先に知らせる(iPhone版と同じ)
+        w.send(JSONObject().put("name", label()).put("hello", true).toString())
+        onOpen()
+    }
     /** PCからの指示(暗号化され、確認コードで照合したPCからだけ届く)。{"cmd": "detect", "device": 製造番号, "detect": {...}} の形。 */
     override fun message(text: String) {
         val o = try { JSONObject(text) } catch (_: Exception) { return }

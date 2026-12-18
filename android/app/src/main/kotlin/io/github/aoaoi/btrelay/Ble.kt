@@ -15,6 +15,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import android.os.Handler
+import android.os.Looper
 import java.io.File
 import java.util.UUID
 
@@ -37,7 +38,15 @@ class DeviceConn(val address: String, var name: String, settings: AnalysisSettin
 
     /** PCへ送るときの機器の識別子。製造番号が読めていればそれ、まだなら名前。 */
     val key get() = serial.ifEmpty { name }
-    val label get() = if (serial.isEmpty()) name else "$name($serial)"
+    /** 画面に出す製造番号。読み出し値は「FW01.01 / SNMD990318 / Mode.. / Mem100 / Bat92」のような複数行なので、SNの後ろだけにする(iPhone版と同じ)。 */
+    val shortSerial: String get() {
+        for (line in serial.lines()) {
+            val t = line.trim()
+            if (t.startsWith("SN") && t.length > 2) return t.substring(2).trim()
+        }
+        return serial.lines().firstOrNull() ?: serial
+    }
+    val label get() = if (serial.isEmpty()) name else "$name($shortSerial)"
 }
 
 data class FoundDevice(val address: String, val name: String, val rssi: Int)
@@ -185,7 +194,14 @@ class BleHub(
         val dev: BluetoothDevice = a.getRemoteDevice(d.address)
         d.ops.clear(); d.opBusy = false
         d.gatt = try {
-            dev.connectGatt(ctx, auto, callback(d), BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, handler)
+            when {
+                Build.VERSION.SDK_INT >= 26 ->
+                    dev.connectGatt(ctx, auto, callback(d), BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, handler)
+                // 6.0〜7.1: 返事は Bluetooth のスレッドに来るので、callback の中で作業スレッドに移す
+                Build.VERSION.SDK_INT >= 23 -> dev.connectGatt(ctx, auto, callback(d), BluetoothDevice.TRANSPORT_LE)
+                // 5.x(FTJ152C): TRANSPORT_LE を指定できない。心電計は BLE だけなので自動でも LE でつながる
+                else -> dev.connectGatt(ctx, auto, callback(d))
+            }
         } catch (_: Exception) { null }
     }
 
@@ -214,8 +230,18 @@ class BleHub(
 
     private fun opDone(d: DeviceConn) { d.opBusy = false; next(d) }
 
+    /**
+     * GATT の返事を作業スレッド(handler)で処理する。Android 8.0 より前は connectGatt に handler を渡せず、
+     * 返事が Bluetooth のスレッドに来るため。値は送られてきた時点で写しておく(後から書き換わるため)。
+     */
+    private fun onWork(block: () -> Unit) {
+        if (Looper.myLooper() == handler.looper) block() else handler.post(block)
+    }
+
     private fun callback(d: DeviceConn) = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) = onWork { stateChanged(g, newState) }
+
+        private fun stateChanged(g: BluetoothGatt, newState: Int) {
             if (d.gatt !== g) { try { g.close() } catch (_: Exception) {}; return }
             if (!devices.contains(d)) { try { g.disconnect(); g.close() } catch (_: Exception) {}; return }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
@@ -238,11 +264,14 @@ class BleHub(
             onChanged()
         }
 
-        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            g.discoverServices()
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) = onWork {
+            if (d.gatt === g) g.discoverServices()
         }
 
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = onWork { discovered(g) }
+
+        private fun discovered(g: BluetoothGatt) {
+            if (d.gatt !== g) return
             val chars = g.services.flatMap { it.characteristics }
             chars.firstOrNull { it.uuid == chInfo && it.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0 }
                 ?.let { ch -> enqueue(d) { it.readCharacteristic(ch) } }   // 機器情報の読み出し
@@ -255,32 +284,36 @@ class BleHub(
             onChanged()
         }
 
-        override fun onDescriptorWrite(g: BluetoothGatt, desc: BluetoothGattDescriptor, status: Int) = opDone(d)
+        override fun onDescriptorWrite(g: BluetoothGatt, desc: BluetoothGattDescriptor, status: Int) = onWork { opDone(d) }
 
         @Deprecated("Android 12 以前")
         override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
             if (Build.VERSION.SDK_INT >= 33) return
-            @Suppress("DEPRECATION") val v = ch.value
-            if (v != null) readInfo(d, ch, v)
-            opDone(d)
+            @Suppress("DEPRECATION") val v = ch.value?.copyOf()
+            onWork {
+                if (v != null) readInfo(d, ch, v)
+                opDone(d)
+            }
         }
 
         override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
             if (Build.VERSION.SDK_INT < 33) return
-            readInfo(d, ch, value)
-            opDone(d)
+            onWork {
+                readInfo(d, ch, value)
+                opDone(d)
+            }
         }
 
         @Deprecated("Android 12 以前")
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
             if (Build.VERSION.SDK_INT >= 33) return
-            @Suppress("DEPRECATION") val v = ch.value ?: return
-            notified(d, ch, v.copyOf())
+            @Suppress("DEPRECATION") val v = ch.value?.copyOf() ?: return
+            onWork { notified(d, ch, v) }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
             if (Build.VERSION.SDK_INT < 33) return
-            notified(d, ch, value)
+            onWork { notified(d, ch, value) }
         }
     }
 

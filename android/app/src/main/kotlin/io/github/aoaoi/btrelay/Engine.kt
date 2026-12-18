@@ -60,7 +60,7 @@ object Engine {
         val changed: () -> Unit = { dirty = true }
         wifi = WifiBinder(app, changed)
         relay = RelayLink(handler, prefs, wifi, changed)
-        mirror = MirrorLink(handler, prefs, wifi, changed, { ble.devices.forEach { it.analysis.mirrorOpened() } }, ::onCommand)
+        mirror = MirrorLink(handler, prefs, wifi, changed, { ble.devices.forEach { it.analysis.mirrorOpened() } }, ::onCommand, { prefs.deviceLabel })
         finder = PcFinder(app, handler, changed)
         ble = BleHub(app, handler, recordFolder, prefs, { settings }, ::onPacket, changed) { prefs.savedDevices = it }
         handler.post(publisher)

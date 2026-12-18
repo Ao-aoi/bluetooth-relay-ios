@@ -77,6 +77,7 @@ class RealtimeECG(
     var droppedSmall = 0
         private set
     private var lastGated = -1_000_000_000
+    private val gatedPeaks = ArrayList<Int>()   // 「小さい波を除く」で捨てた山の通し番号(直近の分)
     var gaps = 0
         private set
     var lostSamples = 0
@@ -126,6 +127,7 @@ class RealtimeECG(
         maHist = DoubleArray(4) { maHist[3] }
         lastConf = -1_000_000_000
         lastGated = -1_000_000_000
+        gatedPeaks.clear()
         cand.clear(); kept = emptyList(); amp.clear()
         lostSamples += missing
     }
@@ -136,11 +138,7 @@ class RealtimeECG(
         var mad = median(DoubleArray(f.size) { abs(f[it] - med) })
         if (mad == 0.0) mad = 1.0
         val ds = detectSettings
-        val sig = when (ds.polarity) {
-            DetectSettings.Polarity.UP -> f
-            DetectSettings.Polarity.DOWN -> DoubleArray(f.size) { -f[it] }
-            DetectSettings.Polarity.BOTH -> DoubleArray(f.size) { abs(f[it] - med) }
-        }
+        val sig = detectionSignal(ds.polarity, med)
         val dist = (fs * ds.minRRSec).toInt()
         val pk = findPeaks(sig, dist, mad * ds.threshold)
         val mask = BeatCleaning.clipDropoutMask(adc, round(0.15 * fs).toInt())
@@ -154,7 +152,12 @@ class RealtimeECG(
                 // 基準は直近8個の山のうち大きい方の半分の中央値
                 val ref = cand.takeLast(8).mapNotNull { amp[it] }.sorted()
                 if (ref.size >= 4 && abs(f[p]) < ds.ampGate * median(ref.subList(ref.size / 2, ref.size).toDoubleArray())) {
-                    if (g > lastGated) { lastGated = g; droppedSmall++ }
+                    if (g > lastGated) {
+                        lastGated = g
+                        droppedSmall++
+                        gatedPeaks.add(g)
+                        if (gatedPeaks.size > 64) gatedPeaks.subList(0, gatedPeaks.size - 64).clear()
+                    }
                     continue
                 }
             }
@@ -165,6 +168,47 @@ class RealtimeECG(
             new = true
         }
         if (new) afterNewPeak()
+    }
+
+    /** R波を探す波形。向きの設定に合わせて、前処理後の波形を裏返したり、振れの大きさにしたりする。 */
+    private fun detectionSignal(p: DetectSettings.Polarity, med: Double): DoubleArray = when (p) {
+        DetectSettings.Polarity.UP -> f
+        DetectSettings.Polarity.DOWN -> DoubleArray(f.size) { -f[it] }
+        DetectSettings.Polarity.BOTH -> DoubleArray(f.size) { abs(f[it] - med) }
+    }
+
+    /**
+     * 通し番号 since 以降で、R波として数えなかった山とその理由。確定した範囲(末尾 lookahead より前)だけ。
+     * 表示のための診断で、検出の結果は変えない。iPhone版 rejectedPeaks の書き写し。
+     */
+    fun rejectedPeaks(since: Int): List<Pair<Int, RejectReason>> {
+        if (f.size < fs * 3) return emptyList()
+        val ds = detectSettings
+        val med = median(f)
+        var mad = median(DoubleArray(f.size) { abs(f[it] - med) })
+        if (mad == 0.0) mad = 1.0
+        val sig = detectionSignal(ds.polarity, med)
+        val lo = maxOf(since, fOff)
+        val hi = n - 1 - lookahead
+        if (lo > hi) return emptyList()
+        val d = maxOf(1, fs / 5)
+        val strong = findPeaks(sig, d, mad * ds.threshold).map { it + fOff }
+        val weak = findPeaks(sig, d, mad * ds.threshold * 0.5)
+        fun near(list: List<Int>, g: Int) = list.any { abs(it - g) <= 3 }
+        val accepted = kept.filter { it >= lo - 5 }
+        val ref = accepted.takeLast(8).mapNotNull { amp[it] }
+        val big = if (ref.isEmpty()) 0.0 else 0.5 * median(ref)
+        val out = ArrayList<Pair<Int, RejectReason>>()
+        for (p in weak) {
+            val g = p + fOff
+            if (g < lo || g > hi || near(accepted, g)) continue
+            when {
+                near(gatedPeaks, g) -> out.add(g to RejectReason.SMALL)
+                near(strong, g) -> out.add(g to RejectReason.INTERVAL)
+                abs(f[p]) >= big && big > 0 -> out.add(g to RejectReason.THRESHOLD)
+            }
+        }
+        return out
     }
 
     private fun afterNewPeak() {
@@ -255,4 +299,11 @@ class EcgSession(val ecg: RealtimeECG = RealtimeECG()) {
     }
 
     fun onGyro(p: GyroPacket) = activity.addGyro(p.seconds, p.values)
+}
+
+/** R波として数えなかった山の理由(心電図に印を付けて、設定を変えたときに本物のR波を落としていないか見るため)。 */
+enum class RejectReason(val key: String) {
+    INTERVAL("interval"),    // 直前のR波に近すぎる(最短間隔、または間隔の短すぎる偽ピークの除去)
+    SMALL("small"),          // 「小さい波を除く」で捨てた
+    THRESHOLD("threshold"),  // しきい値に届かなかった(R波と同じくらいの大きさの山だけを挙げる)
 }

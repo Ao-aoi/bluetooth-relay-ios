@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.aoaoi.btrelay"
-        minSdk = 26          // Android 8.0 以降
+        minSdk = 22          // Android 5.1 以降(デモで使う FTJ152C / arrows M02 に合わせる)
         targetSdk = 35
         // GitHub Actions の実行番号を版の番号にする(入れ直したときに新しい方だと分かるように)
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
@@ -32,13 +32,25 @@ android {
     }
 
     compileOptions {
+        // Android 7.x 以前に無い Java の標準ライブラリ(java.util の新しい関数など)を使っても動くようにする
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+
+    lint {
+        // Android 5.1 に無いAPIを呼んでいたらビルドを止める(実機が手元に無くても気づけるように)
+        checkDependencies = true
+        checkOnly += "NewApi"
+        error += "NewApi"
+        abortOnError = true
+        checkReleaseBuilds = false
+    }
 }
 
 dependencies {
     implementation(project(":ecgcore"))
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")     // Android 5.0 以降で使える
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 }

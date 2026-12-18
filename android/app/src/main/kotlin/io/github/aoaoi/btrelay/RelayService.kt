@@ -23,14 +23,17 @@ class RelayService : Service() {
     private var wake: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private val main = Handler(Looper.getMainLooper())
-    private val nm by lazy { getSystemService(NotificationManager::class.java) }
+    private val nm by lazy { getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         Engine.init(this)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL, "中継", NotificationManager.IMPORTANCE_LOW))
+        // 通知のチャンネルは Android 8.0 から。5.1(FTJ152C)では作らない
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(NotificationChannel(CHANNEL, "中継", NotificationManager.IMPORTANCE_LOW))
+        }
         try {
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(ID, notification("起動中"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
@@ -53,7 +56,8 @@ class RelayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             Engine.shutdown()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+            else @Suppress("DEPRECATION") stopForeground(true)
             stopSelf()
         }
         return START_NOT_STICKY
@@ -81,9 +85,12 @@ class RelayService : Service() {
     }
 
     private fun notification(text: String): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return Notification.Builder(this, CHANNEL)
+        val flags = if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            else PendingIntent.FLAG_UPDATE_CURRENT
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
+        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
+            else @Suppress("DEPRECATION") Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
+        return b
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("Bluetooth Relay")
             .setContentText(text)

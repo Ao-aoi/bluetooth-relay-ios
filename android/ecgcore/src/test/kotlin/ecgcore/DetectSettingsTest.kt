@@ -116,6 +116,26 @@ class DetectSettingsTest {
         assertTrue(overlap(both.kept, r) > 0.98)
     }
 
+    /** 数えなかった山には理由が付く。T波(R波の0.3秒後)が「間隔」「小さい波」で除かれたと分かる(iPhone版 testRejectedPeaks と同じ)。 */
+    @Test fun rejectedPeaks() {
+        val (x, r) = make()
+        val tw = r.map { it + 75 }
+        val longer = run(x, DetectSettings(minRRSec = 0.4))
+        val rejL = longer.rejectedPeaks(longer.n - 2500)
+        val gated = run(x, DetectSettings(ampGate = 0.6))
+        val rejG = gated.rejectedPeaks(gated.n - 2500)
+        val plain = run(x, DetectSettings())
+        val rejP = plain.rejectedPeaks(plain.n - 2500)
+        println("数えなかった山: 最短0.4秒=${rejL.map { it.second.key }} 小さい波=${rejG.map { it.second.key }} 既定=${rejP.size}")
+        assertTrue(rejL.size >= 8)
+        assertTrue(rejL.all { it.second == RejectReason.INTERVAL })
+        assertTrue(overlap(rejL.map { it.first }, tw) > 0.9)
+        assertTrue(rejG.size >= 8)
+        assertTrue(rejG.all { it.second == RejectReason.SMALL })
+        assertTrue(overlap(rejG.map { it.first }, tw) > 0.9)
+        assertEquals(0, rejP.size, "既定ではT波もR波と数えるので、数えなかった山は無い")
+    }
+
     @Test fun clamp() {
         val c = DetectSettings(minRRSec = 5.0, threshold = 0.0, polarity = DetectSettings.Polarity.BOTH, ampGate = 2.0).clamped()
         assertEquals(0.6, c.minRRSec)

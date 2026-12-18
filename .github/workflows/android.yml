@@ -21,6 +21,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: 解析部のテスト(iPhone版と同じ正解データ)
         run: ./gradlew --no-daemon :ecgcore:test
+      - name: Android 5.1 に無いAPIを使っていないか調べる(lint)
+        run: ./gradlew --no-daemon :app:lintDebug
       - name: APKを作る
         run: ./gradlew --no-daemon :app:assembleDebug
       - name: 名前をそろえる
@@ -29,3 +31,9 @@ jobs:
         with:
           name: BluetoothRelay-apk
           path: android/BluetoothRelay-android.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lint-report
+          path: android/app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore

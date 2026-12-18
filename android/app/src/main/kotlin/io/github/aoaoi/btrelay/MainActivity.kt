@@ -96,6 +96,8 @@ class MainActivity : Activity() {
     }
 
     private fun askPermissions() {
+        // Android 5.1(FTJ152C)には実行時の許可が無い(マニフェストに書くだけで使える)
+        if (Build.VERSION.SDK_INT < 23) { ready(); return }
         val want = needed().toMutableList()
         if (Build.VERSION.SDK_INT >= 33) want += Manifest.permission.POST_NOTIFICATIONS
         val missing = want.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -104,6 +106,7 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
+        if (Build.VERSION.SDK_INT < 23) return
         if (needed().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) ready()
         else btText.text = "Bluetooth(付近のデバイス)の許可がないと心電計につなげません。\n設定 → アプリ → Bluetooth Relay → 権限 で許可してください。"
     }
@@ -113,7 +116,8 @@ class MainActivity : Activity() {
         if (adapter != null && !adapter.isEnabled) {
             try { startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) } catch (_: Exception) {}
         }
-        startForegroundService(Intent(this, RelayService::class.java))
+        val i = Intent(this, RelayService::class.java)
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
     }
 
     // ---------------- 画面を作る ----------------
