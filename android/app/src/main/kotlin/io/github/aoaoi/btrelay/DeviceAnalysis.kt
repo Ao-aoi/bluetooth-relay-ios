@@ -57,6 +57,8 @@ class DeviceAnalysis(private val settings: AnalysisSettings, folder: File, tag: 
     var state = "不明"; private set
     var lostPackets = 0; private set
     var elapsed = 0.0; private set
+    /** 短すぎて解析できなかった心電パケットの数(1回に送れる長さが足りず途中で切れたもの) */
+    var badEcg = 0; private set
 
     private var sincePublish = 0
     private var mirrored = 0   // PCへ送り終えた拍の数
@@ -71,7 +73,7 @@ class DeviceAnalysis(private val settings: AnalysisSettings, folder: File, tag: 
     fun receive(kind: Int, data: ByteArray): Boolean {
         recorder.write(kind, data)
         if (kind == 0x01) {
-            val p = EcgPacket.parse(data) ?: return false
+            val p = EcgPacket.parse(data) ?: run { badEcg++; return false }
             session.onPacket(p)
             sincePublish++
             if (sincePublish >= 5) { publish(); return true }

@@ -17,6 +17,10 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
+import java.util.concurrent.Executors
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
@@ -47,6 +51,53 @@ class WifiBinder(ctx: Context, private val onChange: () -> Unit) {
     }
 
     fun stop() { try { cm.unregisterNetworkCallback(cb) } catch (_: Exception) {} }
+
+    /**
+     * host が Wi-Fi の中のアドレスか。USBテザリングの先のPC(192.168.42.x など)へは Wi-Fi に固定すると届かないので、
+     * Wi-Fi に固定するのは Wi-Fi の中のアドレスのときだけにする。名前(数字でない)のときは今まで通り Wi-Fi に固定する。
+     */
+    fun covers(host: String): Boolean {
+        val n = network ?: return false
+        val ip = ipv4(host) ?: return true
+        val lp = try { cm.getLinkProperties(n) } catch (_: Exception) { null } ?: return true
+        return lp.linkAddresses.any { la -> (la.address as? Inet4Address)?.let { sameNet(it, ip, la.prefixLength) } == true }
+    }
+}
+
+/** "192.168.1.10" の形なら4バイトの数、そうでなければ null(名前を引きにいかない)。 */
+fun ipv4(s: String): Int? {
+    val p = s.trim().split(".")
+    if (p.size != 4) return null
+    var v = 0
+    for (x in p) { val b = x.toIntOrNull() ?: return null; if (b !in 0..255) return null; v = (v shl 8) or b }
+    return v
+}
+
+private fun toInt(a: Inet4Address): Int = a.address.fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xFF) }
+
+private fun sameNet(a: Inet4Address, ip: Int, prefix: Int): Boolean {
+    val mask = if (prefix <= 0) 0 else -1 shl (32 - prefix.coerceAtMost(32))
+    return (toInt(a) and mask) == (ip and mask)
+}
+
+/**
+ * USBテザリング: スマホとPCをUSBケーブルでつなぎ、スマホの設定で「USBテザリング」をオンにすると、
+ * スマホとPCの間に小さなネットワークができる(SIMや通信の契約が無くても作れる)。その、このスマホ側のアドレス。
+ */
+object UsbTether {
+    fun address(): Pair<Inet4Address, Int>? {
+        val ifs = try { NetworkInterface.getNetworkInterfaces() } catch (_: Exception) { null } ?: return null
+        for (ni in ifs) {
+            val n = ni.name ?: continue
+            if (!(n.startsWith("rndis") || n.startsWith("usb") || n.startsWith("ncm"))) continue
+            if (!(try { ni.isUp } catch (_: Exception) { false })) continue
+            for (ia in ni.interfaceAddresses) {
+                val a = ia.address
+                if (a is Inet4Address) return a to ia.networkPrefixLength.toInt()
+            }
+        }
+        return null
+    }
 }
 
 /**
@@ -127,7 +178,7 @@ open class WsLink(
             .hostnameVerifier { _, _ -> true }     // 証明書の指紋で確かめるので、名前の確認はしない
             .connectTimeout(5, TimeUnit.SECONDS)
             .pingInterval(10, TimeUnit.SECONDS)    // 切れたことに早く気づくため
-        wifi.network?.let { b.socketFactory(it.socketFactory) }
+        wifi.network?.takeIf { wifi.covers(host) }?.let { b.socketFactory(it.socketFactory) }
         return b.build()
     }
 
@@ -268,9 +319,13 @@ class PcFinder(ctx: Context, private val handler: Handler, private val onChanged
     private var resolving = false
     private var listener: NsdManager.DiscoveryListener? = null
 
+    @Volatile private var usbScan = 0
+    var usbSearching = false; private set
+
     fun search() {
         stop()
         pcs.clear()
+        scanUsb()
         val l = object : NsdManager.DiscoveryListener {
             override fun onStartDiscoveryFailed(t: String, e: Int) { handler.post { searching = false; onChanged() } }
             override fun onStopDiscoveryFailed(t: String, e: Int) {}
@@ -289,6 +344,35 @@ class PcFinder(ctx: Context, private val handler: Handler, private val onChanged
         listener = null
         searching = false
         onChanged()
+    }
+
+    /**
+     * USBテザリングの先にいるPCを探す。Bonjour はUSBの先には届かないことがあるので、
+     * テザリングのネットワーク(192.168.42.x など、最大254台)のPCに、表示のポート9751でつながるか順に試す。
+     */
+    private fun scanUsb() {
+        val (me, prefix) = UsbTether.address() ?: return
+        val g = ++usbScan
+        usbSearching = true
+        onChanged()
+        val mine = toInt(me)
+        val base = mine and (-1 shl (32 - maxOf(prefix, 24)))
+        val pool = Executors.newFixedThreadPool(32)
+        for (k in 1..254) {
+            val ip = base or k
+            if (ip == mine) continue
+            val text = "${ip ushr 24 and 255}.${ip ushr 16 and 255}.${ip ushr 8 and 255}.${ip and 255}"
+            pool.execute {
+                if (usbScan != g) return@execute
+                val ok = try { Socket().use { it.connect(InetSocketAddress(text, 9751), 400) }; true } catch (_: Exception) { false }
+                if (ok) handler.post { if (pcs.none { it.ip == text }) { pcs.add(FoundPC(text, "USBでつないだPC")); onChanged() } }
+            }
+        }
+        pool.shutdown()
+        Thread {
+            try { pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
+            handler.post { if (usbScan == g) { usbSearching = false; onChanged() } }
+        }.start()
     }
 
     /** 名前からIPv4アドレスを調べる(Android 13 以前は同時に1つしか調べられないので、順に)。 */

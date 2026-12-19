@@ -48,6 +48,7 @@ class MainActivity : Activity() {
 
     // PCタブ
     private lateinit var wifiText: TextView
+    private lateinit var usbText: TextView
     private lateinit var pcBox: LinearLayout
     private lateinit var pcSearch: Button
     private lateinit var hostEdit: EditText
@@ -191,6 +192,9 @@ class MainActivity : Activity() {
         val c = column()
         wifiText = text("", 13f)
         c.addView(wifiText)
+        usbText = text("", 13f)
+        c.addView(usbText)
+        c.addView(button("USBテザリングの設定を開く") { openTether() })
         pcSearch = button("PCを探す") { Engine.searchPC() }
         c.addView(pcSearch)
         pcBox = column(); c.addView(pcBox)
@@ -219,6 +223,15 @@ class MainActivity : Activity() {
                 .setPositiveButton("忘れる") { _, _ -> Engine.forgetPCs() }.setNegativeButton("やめる", null).show()
         })
         return page(c)
+    }
+
+    /** USBテザリングの設定の画面を開く(機種で場所が違うので、開けなければ「無線とネットワーク」を開く)。 */
+    private fun openTether() {
+        val tries = listOf(
+            Intent().setClassName("com.android.settings", "com.android.settings.TetherSettings"),
+            Intent(Settings.ACTION_WIRELESS_SETTINGS),
+        )
+        for (i in tries) { try { startActivity(i); return } catch (_: Exception) {} }
     }
 
     private fun host(): String? {
@@ -317,7 +330,9 @@ class MainActivity : Activity() {
         for (d in s.devices) cards[d.address]?.let { fill(it, d) }
 
         // PC
-        wifiText.text = if (s.wifiBound) "Wi-Fi: つながっています(PCへの通信は Wi-Fi を使います)" else "Wi-Fi: 見つかりません。PCと同じ Wi-Fi につないでください"
+        wifiText.text = if (s.wifiBound) "Wi-Fi: つながっています" else "Wi-Fi: つながっていません"
+        usbText.text = if (s.usbIp != null) "USB: テザリング中(このスマホ ${s.usbIp})。「PCを探す」でUSBの先のPCも探します"
+            else "USB: 使っていません。Wi-Fiでつながらないときは、USBケーブルでPCにつなぎ「USBテザリング」をオンにします"
         pcSearch.text = if (s.searchingPC) "PCを探しています…" else "PCを探す"
         val pk = s.pcs.map { it.ip }
         if (pk != pcKeys) {
@@ -443,9 +458,12 @@ class MainActivity : Activity() {
         c.status.text = d.status
         val hr = d.hr?.let { "心拍 ${fmt(it, 0)} bpm" } ?: "心拍 --"
         val rir = d.rir?.let { "RiR ${fmt(it, 3)}" } ?: "RiRが出るまで ${fmt(d.validSec, 0)}/${fmt(d.validSpan, 0)}秒"
-        c.values.text = "$hr   $rir"
+        c.values.text = if (d.badEcg > 0 && d.hr == null)
+            "心拍・RiRを出せません: 心電図のデータが途中で切れています(${d.ecgLen}バイト、105バイト必要。MTU ${d.mtu})"
+        else "$hr   $rir"
         val q = when (d.quality) { 0 -> "良好"; 1 -> "注意"; 2 -> "不良"; else -> "--" }
         c.detail.text = "信号品質 $q ・ 状態 ${d.state} ・ 心電図の欠落パケット ${d.lost} ・ 受信 ${d.ecgCount}" +
+            " ・ 長さ ${d.ecgLen}バイト ・ MTU ${d.mtu}" +
             (d.recording?.let { "\n記録: $it" } ?: "")
         c.wave.set(d.wave, d.peaks)
         fillDetect(c.detect, d.detect, d.droppedSmall)

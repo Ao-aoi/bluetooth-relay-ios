@@ -35,6 +35,12 @@ class DeviceConn(val address: String, var name: String, settings: AnalysisSettin
     val ops = ArrayDeque<(BluetoothGatt) -> Boolean>()
     var opBusy = false
     var opSerial = 0
+    /** 1回に送れる長さ(ATT MTU)。心電パケット(105バイト)を受けるには 108 以上が要る。 */
+    var mtu = 23
+    var mtuRetried = false
+    var discovered = false
+    /** 種類ごとに、最後に届いたパケットの長さ(短いと解析できないので画面に出す) */
+    val lastLen = IntArray(4)
 
     /** PCへ送るときの機器の識別子。製造番号が読めていればそれ、まだなら名前。 */
     val key get() = serial.ifEmpty { name }
@@ -249,6 +255,7 @@ class BleHub(
                 d.everConnected = true
                 d.failures = 0
                 d.status = "サービスを調べています..."
+                d.mtu = 23; d.mtuRetried = false; d.discovered = false
                 // 心電パケットは105バイトあるので、1回に送れる長さ(MTU)を広げてから調べる
                 if (!g.requestMtu(247)) g.discoverServices()
             } else {
@@ -265,14 +272,25 @@ class BleHub(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) = onWork {
-            if (d.gatt === g) g.discoverServices()
+            if (d.gatt !== g) return@onWork
+            if (status == BluetoothGatt.GATT_SUCCESS) d.mtu = mtu
+            onChanged()
+            // 1回目(つないだ直後)はサービスを調べる。2回目(調べた後のやり直し)は操作の列を進める
+            if (!d.discovered) g.discoverServices() else opDone(d)
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = onWork { discovered(g) }
 
         private fun discovered(g: BluetoothGatt) {
             if (d.gatt !== g) return
+            if (d.discovered) return
+            d.discovered = true
             val chars = g.services.flatMap { it.characteristics }
+            // 古い Android では、つないだ直後の MTU の申し込みが通らないことがある。サービスを調べた後にもう一度だけ申し込む
+            if (d.mtu < 108 && !d.mtuRetried) {
+                d.mtuRetried = true
+                enqueue(d) { it.requestMtu(247) }
+            }
             chars.firstOrNull { it.uuid == chInfo && it.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0 }
                 ?.let { ch -> enqueue(d) { it.readCharacteristic(ch) } }   // 機器情報の読み出し
             for (ch in chars) {
@@ -342,6 +360,7 @@ class BleHub(
     private fun notified(d: DeviceConn, ch: BluetoothGattCharacteristic, v: ByteArray) {
         val kind = kinds[ch.uuid] ?: return
         d.counts[kind]++
+        d.lastLen[kind] = v.size
         onPacket(d, kind, v)
     }
 }

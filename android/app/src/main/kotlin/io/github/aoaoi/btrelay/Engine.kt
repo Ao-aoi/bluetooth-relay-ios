@@ -13,6 +13,7 @@ data class DevView(
     val hr: Double?, val rir: Double?, val validSec: Double, val validSpan: Double, val quality: Int?,
     val state: String, val lost: Int, val ecgCount: Int, val wave: FloatArray, val peaks: IntArray,
     val recording: String?, val detect: DetectSettings, val droppedSmall: Int,
+    val mtu: Int = 23, val ecgLen: Int = 0, val badEcg: Int = 0,
 )
 
 data class LinkView(
@@ -25,6 +26,8 @@ data class Snapshot(
     val found: List<FoundDevice> = emptyList(), val devices: List<DevView> = emptyList(),
     val relay: LinkView? = null, val mirror: LinkView? = null,
     val pcs: List<FoundPC> = emptyList(), val searchingPC: Boolean = false, val wifiBound: Boolean = false,
+    /** USBテザリング中なら、このスマホ側のアドレス */
+    val usbIp: String? = null,
     val version: Long = 0,
 )
 
@@ -148,6 +151,15 @@ object Engine {
         l.running, l.connected, l.host, l.pendingFp?.let { Prefs.code(it) }, l.mismatch, l.lastError, buffered, sent,
     )
 
+    private var usbIpCache: String? = null
+    private var usbIpAt = 0L
+    /** USBテザリングのアドレス(調べるのは2秒に1回まで) */
+    private fun usbIp(): String? {
+        val now = System.currentTimeMillis()
+        if (now - usbIpAt > 2000) { usbIpAt = now; usbIpCache = UsbTether.address()?.first?.hostAddress }
+        return usbIpCache
+    }
+
     /** 0.3秒ごとに、変わっていれば画面用の値を作り直す。 */
     private val publisher = object : Runnable {
         override fun run() {
@@ -161,11 +173,12 @@ object Engine {
                         val (w, pk) = a.waveForScreen()
                         DevView(d.address, d.label, d.serial, d.status, d.connected, a.heartRate, a.rir, a.validSec,
                             a.validSpan, a.quality, a.state, a.lostPackets, d.counts[1], w, pk, a.recorder.file?.name,
-                            a.detect, a.droppedSmall)
+                            a.detect, a.droppedSmall, d.mtu, d.lastLen[1], a.badEcg)
                     },
                     relay = linkView(relay, relay.bufferedCount, relay.sentCount),
                     mirror = linkView(mirror),
-                    pcs = finder.pcs.toList(), searchingPC = finder.searching, wifiBound = wifi.network != null,
+                    pcs = finder.pcs.toList(), searchingPC = finder.searching || finder.usbSearching,
+                    wifiBound = wifi.network != null, usbIp = usbIp(),
                     version = ++version,
                 )
             }
