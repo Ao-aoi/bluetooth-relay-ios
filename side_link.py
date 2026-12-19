@@ -186,7 +186,7 @@ async def serve_link(monitor, kind, recv, send_raw):
                 continue
             if not opened:      # iPhoneがこのPCを確かめた。ここで「つながった」にする
                 opened = True
-                monitor.link_open(link, kind, str(hello.get("name") or "iPhone"))
+                monitor.link_open(link, kind, str(hello.get("name") or "スマホ"))
             try:
                 obj = json.loads(text)
             except ValueError:

@@ -382,8 +382,8 @@ def run(args):
                 self.marks.setData([], [])
                 for it in self.rej.values():
                     it.setData([], [])
-                self.note.setText("心電計をiPhoneにつなぐと、ここに心電図が出ます" if u.get("empty")
-                                  else "心電図はまだ届いていません(iPhoneアプリが古いと出ません)")
+                self.note.setText("心電計をスマホにつなぐと、ここに心電図が出ます" if u.get("empty")
+                                  else "心電図はまだ届いていません(スマホのアプリが古いと出ません)")
                 self.note.setPos(-self.win.ecg_seconds / 2, 0)
                 self.ecg.setYRange(-1, 1)
                 return
@@ -531,7 +531,7 @@ def run(args):
                 self.status.setText("")
                 self.refresh()
             else:
-                self.status.setText("iPhoneとつながっていないため、送れませんでした")
+                self.status.setText("スマホとつながっていないため、送れませんでした")
 
         def step(self, key, sign):
             d = self.d or {}
@@ -562,11 +562,11 @@ def run(args):
                 for val, _, _, sub in self.rows.values():
                     val.setText("--")
                     sub.setText("")
-                self.status.setText("このiPhoneアプリは古いため、PCから変えられません。新しい版を入れてください。")
+                self.status.setText("このスマホのアプリは古いため、PCから変えられません。新しい版を入れてください。")
                 return
             if not u["connected"]:
-                self.status.setText("iPhoneとつながっていないため、変えられません")
-            elif not self.status.text().startswith("iPhoneとつながっていない"):
+                self.status.setText("スマホとつながっていないため、変えられません")
+            elif not self.status.text().startswith("スマホとつながっていない"):
                 self.status.setText("")
             rr, gate, thr = float(d.get("minRR", 261)), float(d.get("ampGate", 0)), float(d.get("threshold", 4))
             self.rows["minRR"][0].setText(f"{rr:.0f} ms")
@@ -739,10 +739,10 @@ def run(args):
             if n == 0:
                 v = QtWidgets.QVBoxLayout(self.content)
                 v.addStretch(1)
-                for text, size, color in (("iPhoneからの接続を待っています", 22, TEXT),
+                for text, size, color in (("スマホからの接続を待っています", 22, TEXT),
                                           (f"このPCのIPアドレス {self.ip}  ポート {self.port}", 15, SUB),
                                           ("確認コード " + relay_tls.code(), 30, ACCENT),
-                                          ("iPhoneアプリの「接続」タブでこのPCを選び、「PCに解析結果を表示」を始めてください", 13, SUB)):
+                                          ("スマホのアプリの「接続」タブでこのPCを選び、「PCに解析結果を表示」を始めてください", 13, SUB)):
                     w = label(text, size, color, size >= 22)
                     w.setAlignment(QtCore.Qt.AlignCenter)
                     v.addWidget(w)
@@ -863,9 +863,9 @@ def run(args):
             via = self.monitor.route_note()   # USB・Bluetoothでつながっている分(Wi-Fiだけなら空)
             via = f"  ({via})" if via else ""
             if n and not real:   # iPhoneとはつながったが、心電計のデータはまだ無い(空の枠だけ)
-                self.conn.setText("iPhoneと接続中" + via)
+                self.conn.setText("スマホと接続中" + via)
             elif n == 0:
-                self.conn.setText("iPhoneと接続中" + via if self.monitor.mirror_links else "待機中")
+                self.conn.setText("スマホと接続中" + via if self.monitor.mirror_links else "待機中")
                 self.update_wait()
             else:
                 self.conn.setText(f"受信中 {live}/{len(real)}台" + via)
@@ -882,7 +882,7 @@ def run(args):
             try:
                 lines = self.monitor.link_status()
                 note.setText("\n".join(lines))
-                self.wait_title.setText("心電計のデータを待っています" if self.monitor.mirror_links else "iPhoneからの接続を待っています")
+                self.wait_title.setText("心電計のデータを待っています" if self.monitor.mirror_links else "スマホからの接続を待っています")
             except RuntimeError:   # 画面を作り直した直後
                 pass
 
@@ -1037,7 +1037,7 @@ class DemoFeeder:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="iPhoneアプリの心電図と解析結果をPCに表示する(新しい画面)")
+    ap = argparse.ArgumentParser(description="スマホのアプリの心電図と解析結果をPCに表示する(新しい画面)")
     ap.add_argument("--minutes", type=float, default=10.0, help="心拍数・RiRのグラフに表示する時間[分](既定10)")
     ap.add_argument("--ecg-seconds", type=float, default=6.0, help="心電図に表示する長さ[秒](既定6)")
     ap.add_argument("--port", type=int, default=core.PORT)

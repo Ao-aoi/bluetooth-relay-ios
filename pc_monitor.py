@@ -160,7 +160,7 @@ class Monitor:
         """解析結果でつながっている接続の数(Wi-Fi・USB・Bluetoothの合計)。"""
         return len(self.links)
 
-    def link_open(self, link, kind, name="iPhone"):
+    def link_open(self, link, kind, name="スマホ"):
         with self.lock:
             self.links[link] = [kind, name]
             self.empty[link] = name   # 名前が届くまでは「iPhone」
@@ -207,7 +207,7 @@ class Monitor:
             side = [t for t in self.side_notes.values()]
         lines = []
         if m:
-            lines.append(f"iPhone {m}台とつながりました。心電計をiPhoneにつなぐと、ここに表示されます")
+            lines.append(f"スマホ {m}台とつながりました。心電計をスマホにつなぐと、ここに表示されます")
             via = [f"{label} {routes[k]}台" for k, label in (("usb", "USBケーブル"), ("ble", "Bluetooth")) if routes.get(k)]
             if via:
                 lines.append("Wi-Fiの代わりに使っている経路: " + " / ".join(via))
@@ -261,7 +261,7 @@ class Monitor:
 
     def on_message(self, text, link=None):
         msg = json.loads(text)
-        name = str(msg.get("name") or "iPhone")
+        name = str(msg.get("name") or "スマホ")
         device = str(msg.get("device") or "")
         key = (name, device)
         with self.lock:
@@ -618,7 +618,7 @@ class Display:
         fig.clf()
         self.lanes, self.tabs, self.rows, self.ctrls = [], [], [], []
         if not phones:
-            fig.text(0.5, 0.55, "iPhoneからの接続を待っています", ha="center", va="center", fontsize=16)
+            fig.text(0.5, 0.55, "スマホからの接続を待っています", ha="center", va="center", fontsize=16)
             fig.text(0.5, 0.40, "確認コード " + relay_tls.code(), ha="center", va="center", fontsize=20)
             for k, line in enumerate(self.monitor.link_status()):   # iPhoneとつながったが、心電計のデータがまだ無いとき
                 fig.text(0.5, 0.25 - 0.08 * k, line, ha="center", va="center", fontsize=12, color="green")
@@ -698,7 +698,7 @@ class Display:
                 items.append(("切断", 10, gray, False))
             if last.get("empty"):   # iPhoneとつながったが、心電計のデータがまだ無い: 空の枠
                 items = [(f"{i + 1}  --", 12, gray, True), ("--", 16, gray, False), (name, 9, gray, False),
-                         ("iPhoneとつながりました", 10, "green", False)]
+                         ("スマホとつながりました", 10, "green", False)]
             self.stack(ax_l, items)
             note = ax.text(0.5, 0.5, "", transform=ax.transAxes, ha="center", va="center", fontsize=11,
                            color=gray, animated=True)
@@ -779,10 +779,10 @@ class Display:
 
         put(f"R波の検出({i + 1} {short_name(name)}):", color=unit_color(i), bold=True)
         if d is None:
-            put("iPhoneアプリを新しくすると、ここで変えられます(T波をR波と数えるとき用)", color="gray")
+            put("スマホのアプリを新しくすると、ここで変えられます(T波をR波と数えるとき用)", color="gray")
             return
         if not connected:
-            put("iPhoneとつながっていないため変えられません", color="gray")
+            put("スマホとつながっていないため変えられません", color="gray")
             return
         rr = float(d.get("minRR", 261))
         gate = float(d.get("ampGate", 0))
@@ -841,8 +841,8 @@ class Display:
             if wave_end is None:
                 line.set_data([], [])
                 marks.set_data([], [])
-                note.set_text("心電計をiPhoneにつなぐと、ここに心電図が出ます" if i in getattr(self, "empty_rows", ())
-                              else "心電図はまだ届いていません(iPhoneアプリが古いと出ません)")
+                note.set_text("心電計をスマホにつなぐと、ここに心電図が出ます" if i in getattr(self, "empty_rows", ())
+                              else "心電図はまだ届いていません(スマホのアプリが古いと出ません)")
                 continue
             note.set_text("")
             # 右端の位置: 届いた分より ECG_DELAY 秒手前を、時計どおりに進める
@@ -917,7 +917,7 @@ def japanese_fonts():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="iPhoneアプリの解析結果をPCに表示する")
+    ap = argparse.ArgumentParser(description="スマホのアプリの解析結果をPCに表示する")
     ap.add_argument("--minutes", type=float, default=10.0, help="グラフに表示する時間[分](既定10)")
     ap.add_argument("--ecg-seconds", type=float, default=6.0, help="心電図に表示する長さ[秒](既定6)")
     ap.add_argument("--port", type=int, default=PORT)
