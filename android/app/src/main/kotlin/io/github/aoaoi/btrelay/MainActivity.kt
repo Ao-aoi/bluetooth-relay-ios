@@ -56,6 +56,7 @@ class MainActivity : Activity() {
     private lateinit var relayText: TextView
     private lateinit var mirrorButton: Button
     private lateinit var mirrorText: TextView
+    private lateinit var sideText: TextView
     private var pcKeys = listOf<String>()
     private var dialog: AlertDialog? = null
     private var dialogCode: String? = null
@@ -90,6 +91,7 @@ class MainActivity : Activity() {
         val l = ArrayList<String>()
         if (Build.VERSION.SDK_INT >= 31) {
             l += Manifest.permission.BLUETOOTH_SCAN; l += Manifest.permission.BLUETOOTH_CONNECT
+            l += Manifest.permission.BLUETOOTH_ADVERTISE   // Wi-Fiでつながらないとき、PCへBluetoothで送る
         } else {
             l += Manifest.permission.ACCESS_FINE_LOCATION
         }
@@ -213,10 +215,12 @@ class MainActivity : Activity() {
         c.addView(relayButton); c.addView(relayText)
         c.addView(text("解析結果の表示(pc_monitor)", 16f, bold = true))
         mirrorButton = button("PCに解析結果を表示") {
-            if (Engine.snapshot.mirror?.running == true) Engine.stopMirror() else host()?.let { Engine.startMirror(it) }
+            if (Engine.snapshot.mirror?.running == true) Engine.stopMirror() else Engine.startMirror(hostEdit.text.toString().trim())
         }
         mirrorText = text("", 13f)
-        c.addView(mirrorButton); c.addView(mirrorText)
+        sideText = text("", 13f)
+        c.addView(mirrorButton); c.addView(mirrorText); c.addView(sideText)
+        c.addView(text("Wi-Fiでつながらないときは、自動でBluetoothでもPCを待ちます。IPアドレスが空のままでも始められます(Bluetoothだけ)。", 12f))
         c.addView(text(""))
         c.addView(button("覚えたPCを忘れる") {
             AlertDialog.Builder(this).setMessage("覚えたPC(確認コード)を全部忘れます。次につなぐときに、もう一度確認コードを照合します。")
@@ -346,9 +350,10 @@ class MainActivity : Activity() {
         }
         s.mirror?.let {
             mirrorButton.text = if (it.running) "PCへの表示を止める" else "PCに解析結果を表示"
-            mirrorText.text = linkText(it)
+            mirrorText.text = if (it.running && it.host.isEmpty()) "Wi-Fi: IPアドレスが空なので使いません" else linkText(it)
         }
-        val code = s.relay?.pendingCode ?: s.mirror?.pendingCode
+        s.side?.let { sideText.text = it.text }
+        val code = s.relay?.pendingCode ?: s.mirror?.pendingCode ?: s.side?.pendingCode
         if (code != null && code != dialogCode) {
             dialog?.dismiss()
             dialogCode = code

@@ -21,6 +21,9 @@ data class LinkView(
     val mismatch: Boolean, val error: String, val buffered: Int = 0, val sent: Int = 0,
 )
 
+/** Bluetoothで直接PCへ送る経路の状態(画面用)。 */
+data class SideView(val text: String, val pendingCode: String?, val linked: Boolean)
+
 data class Snapshot(
     val bluetoothOn: Boolean = false, val scanning: Boolean = false, val scanError: String = "",
     val found: List<FoundDevice> = emptyList(), val devices: List<DevView> = emptyList(),
@@ -28,6 +31,7 @@ data class Snapshot(
     val pcs: List<FoundPC> = emptyList(), val searchingPC: Boolean = false, val wifiBound: Boolean = false,
     /** USBテザリング中なら、このスマホ側のアドレス */
     val usbIp: String? = null,
+    val side: SideView? = null,
     val version: Long = 0,
 )
 
@@ -44,6 +48,9 @@ object Engine {
     private lateinit var relay: RelayLink
     private lateinit var mirror: MirrorLink
     private lateinit var finder: PcFinder
+    private lateinit var side: BleSideLink
+    private var wifiDownSince = 0L     // PCの表示(Wi-Fi)がつながらなくなった時刻
+    private var wifiUpSince = 0L       // つながった時刻
     lateinit var recordFolder: File; private set
     private var started = false
     private var settings = AnalysisSettings()
@@ -65,8 +72,40 @@ object Engine {
         relay = RelayLink(handler, prefs, wifi, changed)
         mirror = MirrorLink(handler, prefs, wifi, changed, { ble.devices.forEach { it.analysis.mirrorOpened() } }, ::onCommand, { prefs.deviceLabel })
         finder = PcFinder(app, handler, changed)
+        side = BleSideLink(app, handler, prefs, { prefs.deviceLabel }, changed, ::onCommand) {
+            // Bluetoothでつながった: 空の枠を出し、直近の拍と心電図をまとめて送り直す
+            side.send(JSONObject().put("name", prefs.deviceLabel).put("hello", true).toString())
+            ble.devices.forEach { it.analysis.mirrorOpened() }
+            for (d in ble.devices) if (sendMirror(null)) side.send(d.analysis.mirrorMessage(prefs.deviceLabel))
+        }
         ble = BleHub(app, handler, recordFolder, prefs, { settings }, ::onPacket, changed) { prefs.savedDevices = it }
         handler.post(publisher)
+        handler.post(router)
+    }
+
+    /**
+     * どの経路でPCの表示に送るか(iPhone版と同じ順): Wi-Fi が5秒つながっていればそれだけ。
+     * Wi-Fi が5秒つながらない(またはPCのアドレスが空)なら、Bluetoothでも待ち受ける。
+     */
+    private val router = object : Runnable {
+        override fun run() {
+            val now = System.currentTimeMillis()
+            if (mirror.connected) { wifiDownSince = 0; if (wifiUpSince == 0L) wifiUpSince = now }
+            else { wifiUpSince = 0; if (wifiDownSince == 0L) wifiDownSince = now }
+            when {
+                !mirror.running -> side.stop()
+                mirror.connected && now - wifiUpSince >= 5000 -> side.stop()
+                !mirror.connected && (mirror.host.isEmpty() || now - wifiDownSince >= 5000) -> side.start()
+            }
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    /** いまPCの表示へ送れるか。text があれば、使える経路で送る。 */
+    private fun sendMirror(text: String?): Boolean {
+        val ok = mirror.connected || side.linked
+        if (text != null) { if (mirror.connected) mirror.send(text) else if (side.linked) side.send(text) }
+        return ok
     }
 
     /** 権限がそろってから呼ぶ(RelayService の開始時)。 */
@@ -86,7 +125,7 @@ object Engine {
     fun shutdown() = handler.post {
         ble.stopScan()
         ble.disconnectAll()
-        relay.stop(); mirror.stop(); finder.stop(); wifi.stop()
+        relay.stop(); mirror.stop(); side.stop(); finder.stop(); wifi.stop()
         started = false
         dirty = true
     }
@@ -94,8 +133,8 @@ object Engine {
     private fun onPacket(d: DeviceConn, kind: Int, data: ByteArray) {
         relay.send(kind, d.key, data)
         if (kind == 0x01 || kind == 0x02) {
-            if (d.analysis.receive(kind, data) && mirror.connected) {
-                mirror.send(d.analysis.mirrorMessage(prefs.deviceLabel))
+            if (d.analysis.receive(kind, data) && sendMirror(null)) {
+                sendMirror(d.analysis.mirrorMessage(prefs.deviceLabel))
             }
         }
         if (kind == 0x01) dirty = true
@@ -111,7 +150,7 @@ object Engine {
 
     private fun changeDetect(dev: DeviceConn, d: DetectSettings) {
         if (!dev.analysis.setDetect(d)) return
-        if (mirror.connected) mirror.send(dev.analysis.mirrorMessage(prefs.deviceLabel))
+        if (sendMirror(null)) sendMirror(dev.analysis.mirrorMessage(prefs.deviceLabel))
         dirty = true
     }
 
@@ -129,15 +168,17 @@ object Engine {
     fun searchPC() = handler.post { finder.search() }
     fun startRelay(host: String) = handler.post { prefs.lastHost = host; relay.start(host) }
     fun stopRelay() = handler.post { relay.stop() }
-    fun startMirror(host: String) = handler.post { prefs.lastHost = host; mirror.start(host) }
+    fun startMirror(host: String) = handler.post { if (host.isNotEmpty()) prefs.lastHost = host; mirror.start(host) }
     fun stopMirror() = handler.post { mirror.stop() }
     fun trustPending() = handler.post {
-        val fp = relay.pendingFp ?: mirror.pendingFp
-        relay.trust(); mirror.trust()
+        val fp = relay.pendingFp ?: mirror.pendingFp ?: side.pendingFp
+        if (relay.pendingFp != null || mirror.pendingFp != null) { relay.trust(); mirror.trust() } else side.trust()
         if (fp != null) dirty = true
     }
-    fun rejectPending() = handler.post { relay.rejectPending(); mirror.rejectPending() }
-    fun forgetPCs() = handler.post { prefs.forgetPins(); dirty = true }
+    fun rejectPending() = handler.post {
+        if (relay.pendingFp != null || mirror.pendingFp != null) { relay.rejectPending(); mirror.rejectPending() } else side.reject()
+    }
+    fun forgetPCs() = handler.post { prefs.forgetPins(); side.forget(); dirty = true }
 
     /** 設定を変えたら、つないでいる心電計の解析を最初からやり直す(記録は新しいファイルになる)。 */
     fun applySettings(s: AnalysisSettings) = handler.post {
@@ -150,6 +191,18 @@ object Engine {
     private fun linkView(l: WsLink, buffered: Int = 0, sent: Int = 0) = LinkView(
         l.running, l.connected, l.host, l.pendingFp?.let { Prefs.code(it) }, l.mismatch, l.lastError, buffered, sent,
     )
+
+    private fun sideView(): SideView {
+        val t = when {
+            side.unsupported.isNotEmpty() && !side.linked -> "Bluetooth: ${side.unsupported}"
+            side.state == BleSideLink.State.OFF -> if (mirror.running) "Bluetooth: Wi-Fiでつながっているので使っていません" else "Bluetooth: 止まっています"
+            side.state == BleSideLink.State.UNAVAILABLE -> "Bluetooth: オフです"
+            side.state == BleSideLink.State.WAITING -> "Bluetooth: PCを待っています(PCのモニターが見つけてつなぎに来ます)"
+            side.state == BleSideLink.State.CHECKING -> if (side.pendingFp != null) "Bluetooth: 確認コードの照合待ち" else "Bluetooth: PCを確かめています"
+            else -> "Bluetooth: PCにつながっています(暗号化)"
+        }
+        return SideView(t, side.pendingFp?.let { Prefs.code(it) }, side.linked)
+    }
 
     private var usbIpCache: String? = null
     private var usbIpAt = 0L
@@ -178,7 +231,7 @@ object Engine {
                     relay = linkView(relay, relay.bufferedCount, relay.sentCount),
                     mirror = linkView(mirror),
                     pcs = finder.pcs.toList(), searchingPC = finder.searching || finder.usbSearching,
-                    wifiBound = wifi.network != null, usbIp = usbIp(),
+                    wifiBound = wifi.network != null, usbIp = usbIp(), side = sideView(),
                     version = ++version,
                 )
             }

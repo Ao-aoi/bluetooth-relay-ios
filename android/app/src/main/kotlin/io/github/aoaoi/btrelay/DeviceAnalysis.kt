@@ -61,6 +61,9 @@ class DeviceAnalysis(private val settings: AnalysisSettings, folder: File, tag: 
     var badEcg = 0; private set
 
     private var sincePublish = 0
+    /** 送った解析結果の通し番号。経路(Wi-Fi・Bluetooth)を切り替えたとき、PCが同じものを2回数えないように付ける */
+    private val sid = java.util.UUID.randomUUID().toString().take(8)
+    private var seq = 0
     private var mirrored = 0   // PCへ送り終えた拍の数
     private var waveSent = 0   // PCへ送り終えた心電図のサンプル(通し番号)
 
@@ -143,6 +146,8 @@ class DeviceAnalysis(private val settings: AnalysisSettings, folder: File, tag: 
             .put("peaks", peaks)
             .put("detect", DetectJson.of(detect, e.droppedSmall))
             .put("rejected", rejected)
+            .put("sid", sid)
+            .put("seq", ++seq)
         mirrored = beats.size
         waveSent = e.n
         return o.toString()

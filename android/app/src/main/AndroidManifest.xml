@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" tools:targetApi="s" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- Wi-Fiでつながらないとき、このスマホが周辺機器になってPCへBluetoothで送る(Android 12 以降で要る) -->
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
 
     <!-- PCへの送信(Wi-Fi)と、PCを探す(Bonjour) -->
