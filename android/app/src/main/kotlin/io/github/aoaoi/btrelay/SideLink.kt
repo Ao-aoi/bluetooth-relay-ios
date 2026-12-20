@@ -226,6 +226,11 @@ class BleSideLink(
     var wanted = false; private set
     var pendingFp: String? = null; private set
     val linked get() = state == State.LINKED
+    /** つながらないときに原因を見分けるための数(画面に出す) */
+    var sentBytes = 0L; private set
+    var gotChunks = 0; private set
+    var gotMessages = 0; private set
+    var problem = ""; private set
 
     private val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val adapter: BluetoothAdapter? get() = manager.adapter
@@ -241,6 +246,8 @@ class BleSideLink(
     private val crypto = SideCrypto()
     private var heldEph: ByteArray? = null
     private val rejected = HashSet<String>()
+    private val prepared = HashMap<String, ByteArrayOutputStream>()   // 長い書き込み(分けて届く)をためる
+    private var sendSeq = 0
 
     private fun set(s: State) { if (state != s) { state = s; onChanged() } }
 
@@ -341,6 +348,7 @@ class BleSideLink(
     // ---- 手順 ----
 
     private fun beginSession() {
+        sentBytes = 0; gotChunks = 0; gotMessages = 0; problem = ""
         heldEph = null
         if (pendingFp != null) pendingFp = null
         set(State.CHECKING)
@@ -357,12 +365,16 @@ class BleSideLink(
 
     private fun receive(m: ByteArray) {
         if (m.isEmpty()) return
+        gotMessages++
+        onChanged()
         val first = m[0].toInt().toChar()
         if (first == 'J') {
             if (crypto.ready) return
-            val o = try { JSONObject(String(m, 1, m.size - 1, Charsets.UTF_8)) } catch (_: Exception) { return }
+            val o = try { JSONObject(String(m, 1, m.size - 1, Charsets.UTF_8)) } catch (_: Exception) {
+                problem = "PCの返事が読めませんでした(${m.size}バイト)"; onChanged(); return
+            }
             if (o.optString("type") != "auth") return
-            val (fp, pcEph) = crypto.check(o) ?: return
+            val (fp, pcEph) = crypto.check(o) ?: run { problem = "PCの名乗り(署名)を確かめられませんでした"; onChanged(); return }
             if (fp in rejected) return
             if (prefs.isTrusted(fp)) finish(pcEph) else { heldEph = pcEph; pendingFp = fp; onChanged() }
         } else if (first == 'E') {
@@ -388,7 +400,7 @@ class BleSideLink(
     }
 
     private fun finish(pcEph: ByteArray) {
-        if (!crypto.finish(pcEph)) return
+        if (!crypto.finish(pcEph)) { problem = "共通鍵を作れませんでした"; onChanged(); return }
         set(State.LINKED)
         // 心電計が無くてもつながりが切れていないことをPCに知らせる(PCは20秒届かないと切る)
         handler.removeCallbacks(ping)
@@ -445,10 +457,11 @@ class BleSideLink(
         } catch (_: Exception) { false }
         if (ok) {
             queue.removeFirst(); queued -= next.size
+            sentBytes += next.size
             sending = true
-            // 送り終わりの知らせが来ない機種のため、少し待っても来なければ次へ
-            val mark = next
-            handler.postDelayed({ if (sending && queue.firstOrNull() !== mark) { sending = false; pump() } }, 200)
+            // 送り終わりの知らせが来ない機種のため、少し待っても来なければ次へ(その後に別の通知を送っていれば何もしない)
+            val mine = ++sendSeq
+            handler.postDelayed({ if (sending && sendSeq == mine) { sending = false; pump() } }, 200)
         } else {
             handler.postDelayed({ pump() }, 20)
         }
@@ -509,16 +522,38 @@ class BleSideLink(
         ) {
             if (responseNeeded) try { server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value) } catch (_: Exception) {}
             val v = value?.copyOf() ?: return
+            if (ch.uuid != CMD) return
             onWork {
-                if (ch.uuid != CMD || device.address != central?.address || v.isEmpty()) return@onWork
-                val flag = v[0].toInt()
-                if (flag and 1 != 0) inbox = ByteArrayOutputStream()
-                val box = inbox ?: return@onWork
-                box.write(v, 1, v.size - 1)
-                if (box.size() > 1_000_000) { inbox = null; return@onWork }
-                if (flag and 2 != 0) { inbox = null; receive(box.toByteArray()) }
+                if (preparedWrite) {
+                    // 1回に送れる長さより長い書き込みは、分けて届き、最後に「実行」が来る(onExecuteWrite)
+                    val b = prepared.getOrPut(device.address) { ByteArrayOutputStream() }
+                    if (offset == 0) b.reset()
+                    b.write(v)
+                } else {
+                    written(device, v)
+                }
             }
         }
+
+        override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
+            try { server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null) } catch (_: Exception) {}
+            onWork {
+                val b = prepared.remove(device.address) ?: return@onWork
+                if (execute) written(device, b.toByteArray())
+            }
+        }
+    }
+
+    /** PCからの書き込み1つ(先頭1バイト 1=始まり 2=終わり)。 */
+    private fun written(device: BluetoothDevice, v: ByteArray) {
+        if (device.address != central?.address || v.isEmpty()) return
+        gotChunks++
+        val flag = v[0].toInt()
+        if (flag and 1 != 0) inbox = ByteArrayOutputStream()
+        val box = inbox ?: return
+        box.write(v, 1, v.size - 1)
+        if (box.size() > 1_000_000) { inbox = null; return }
+        if (flag and 2 != 0) { inbox = null; receive(box.toByteArray()) }
     }
 
     companion object {

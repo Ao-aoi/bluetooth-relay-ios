@@ -198,7 +198,9 @@ object Engine {
             side.state == BleSideLink.State.OFF -> if (mirror.running) "Bluetooth: Wi-Fiでつながっているので使っていません" else "Bluetooth: 止まっています"
             side.state == BleSideLink.State.UNAVAILABLE -> "Bluetooth: オフです"
             side.state == BleSideLink.State.WAITING -> "Bluetooth: PCを待っています(PCのモニターが見つけてつなぎに来ます)"
-            side.state == BleSideLink.State.CHECKING -> if (side.pendingFp != null) "Bluetooth: 確認コードの照合待ち" else "Bluetooth: PCを確かめています"
+            side.state == BleSideLink.State.CHECKING -> if (side.pendingFp != null) "Bluetooth: 確認コードの照合待ち"
+                else "Bluetooth: PCを確かめています(送った ${side.sentBytes}バイト・受けた ${side.gotChunks}件/${side.gotMessages}通)" +
+                    if (side.problem.isNotEmpty()) "\n${side.problem}" else ""
             else -> "Bluetooth: PCにつながっています(暗号化)"
         }
         return SideView(t, side.pendingFp?.let { Prefs.code(it) }, side.linked)
