@@ -49,6 +49,7 @@ import collections
 import json
 import os
 import socket
+import sys
 import threading
 import time
 
@@ -918,6 +919,11 @@ def japanese_fonts():
 
 def main():
     ap = argparse.ArgumentParser(description="スマホのアプリの解析結果をPCに表示する")
+    if "--check-ble" in sys.argv:   # exe に Bluetooth の部品が入っているか(CIで確かめる)
+        import side_link
+        side_link.check_ble()
+        print("BLE OK")
+        return
     ap.add_argument("--minutes", type=float, default=10.0, help="グラフに表示する時間[分](既定10)")
     ap.add_argument("--ecg-seconds", type=float, default=6.0, help="心電図に表示する長さ[秒](既定6)")
     ap.add_argument("--port", type=int, default=PORT)

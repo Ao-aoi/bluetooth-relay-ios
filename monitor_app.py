@@ -1037,6 +1037,11 @@ class DemoFeeder:
 
 
 def main():
+    if "--check-ble" in sys.argv:   # exe に Bluetooth の部品が入っているか(CIで確かめる)
+        import side_link
+        side_link.check_ble()
+        print("BLE OK")
+        return
     ap = argparse.ArgumentParser(description="スマホのアプリの心電図と解析結果をPCに表示する(新しい画面)")
     ap.add_argument("--minutes", type=float, default=10.0, help="心拍数・RiRのグラフに表示する時間[分](既定10)")
     ap.add_argument("--ecg-seconds", type=float, default=6.0, help="心電図に表示する長さ[秒](既定6)")

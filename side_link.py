@@ -208,6 +208,15 @@ async def serve_link(monitor, kind, recv, send_raw):
 
 # ---- Bluetooth ----
 
+def check_ble():
+    """exe に Bluetooth の部品(bleak と Windows の winrt)が入っているか確かめる(CIで使う)。足りなければ ImportError。"""
+    from bleak import BleakClient, BleakScanner  # noqa: F401
+    if sys.platform == "win32":
+        from bleak.backends.winrt.client import BleakClientWinRT  # noqa: F401
+        from bleak.backends.winrt.scanner import BleakScannerWinRT  # noqa: F401
+    return True
+
+
 async def run_ble(monitor):
     """iPhoneアプリの知らせを探し続け、見つけたらつなぐ。bleak が無い・Bluetoothが無いPCでは何もしない。"""
     try:
@@ -259,7 +268,7 @@ async def run_ble(monitor):
             found = await BleakScanner.discover(timeout=4.0, service_uuids=[SERVICE])
             monitor.side_note("ble", "")
         except Exception as e:  # Bluetoothが無い・オフ
-            monitor.side_note("ble", f"Bluetoothの補助は使えません({type(e).__name__})")
+            monitor.side_note("ble", f"Bluetoothの補助は使えません({type(e).__name__}: {str(e)[:60]})")
             await asyncio.sleep(15)
             continue
         for d in found:
