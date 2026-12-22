@@ -35,11 +35,11 @@ def parse(msg):
 
 
 async def handler(ws):
-    print("iPhone接続")
+    print("スマホ接続")
     n = 0
     async for msg in ws:
         if isinstance(msg, str):
-            print("iPhone:", msg)
+            print("スマホ:", msg)
             if "buffered=" in msg and not msg.endswith("=0"):
                 await ws.send("pull")   # ためてあるデータを全部送らせる
             continue
@@ -51,7 +51,7 @@ async def handler(ws):
         if n % 100 == 0:
             OUT.flush(); print("受信", n)
         # TODO: NetworkSource へ (kind, device, packet) を渡す
-    OUT.flush(); print("iPhone切断")
+    OUT.flush(); print("スマホ切断")
 
 async def main():
     relay_tls.console_utf8()

@@ -121,6 +121,9 @@ final class AnalysisModel: ObservableObject {
     private let tag: String?        // 記録ファイル名に入れる心電計の名前(nil なら記録しない)
     private var mirrored = 0        // PCへ送り終えた拍の数
     private var waveSent = 0        // PCへ送り終えた心電図のサンプル(通し番号)
+    /// 送った順番。PCは経路を切り替えたときに、別の経路から遅れて届いた古い分を捨てる(sid が同じ間だけ比べる)。
+    private let sid = String(UUID().uuidString.prefix(8))
+    private var seq = 0
     private static let mirrorHistory = 3600   // PCにつながったときに送り直す拍の数(最大)
     static let waveLength = 1250    // 250Hz × 5秒
 
@@ -158,7 +161,7 @@ final class AnalysisModel: ObservableObject {
     /// 心電図も、前回送った後に届いた分(記録値そのまま、250Hz)を "wave" に付ける。
     /// "waveStart" は wave の先頭の通し番号、"peaks" は直近3秒のR波の通し番号。
     private func sendMirror() {
-        guard let mirror, mirror.connected, tag != nil else { return }
+        guard let mirror, mirror.canSend, tag != nil, !deviceID.isEmpty else { return }   // 製造番号を読むまでは送らない
         let new = points[min(mirrored, points.count)...]
         let beats: [[Any]] = new.map { [$0.t, $0.hr, $0.rir.map { $0 as Any } ?? NSNull()] }
         let e = session.ecg
@@ -167,7 +170,10 @@ final class AnalysisModel: ObservableObject {
         let wave = e.adc.suffix(e.n - waveStart).map { Int($0) }
         let peaks = e.kept.suffix(20).filter { $0 >= e.n - 3 * e.fs }
         let rejected = e.rejectedPeaks(since: e.n - 3 * e.fs).map { [$0.sample, $0.reason.rawValue] as [Any] }
+        seq += 1
         mirror.send([
+            "sid": sid,
+            "seq": seq,
             "name": AnalysisModel.deviceLabel,
             "device": deviceID,
             "elapsed": elapsed,

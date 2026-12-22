@@ -82,20 +82,28 @@ struct ConnectionTab: View {
             } footer: {
                 Text("PCの画面に出ているIPアドレスと、上の接続先が同じかを確かめてください。Wi-Fiが変わるとPCのIPアドレスも変わります")
             }
-            Section("PCに解析結果を表示") {
+            Section {
                 Button(mirror.running ? "表示停止" : "表示開始") {
                     LinkError.tap()
                     mirror.running ? mirror.stop() : mirror.start(host: host)
                 }
-                .disabled(!mirror.running && host.isEmpty)
-                LinkStatusView(status: mirror.statusText, connected: mirror.connected, busy: mirror.busy,
-                               error: mirror.lastError, lastTry: mirror.lastTry)
-                if mirror.connected && ble.devices.isEmpty {
+                // Wi-Fiの経路の失敗の理由は、USBかBluetoothで送れている間は出さない
+                LinkStatusView(status: mirror.statusText, connected: mirror.canSend, busy: mirror.busy,
+                               error: mirror.route == .none ? mirror.lastError : nil, lastTry: mirror.lastTry)
+                if mirror.running {
+                    Row("USBケーブル", value: MirrorClient.sideText(mirror.usbState, usb: true))
+                    Row("Bluetooth", value: MirrorClient.sideText(mirror.bleState, usb: false))
+                }
+                if mirror.canSend && ble.devices.isEmpty {
                     // 解析結果は心電計のデータがあるときだけ送る。PCには空の枠が出ていることを伝える
                     Text("PCとつながりました。心電計をつなぐと、PCに心拍数と心電図が出ます")
                         .font(.footnote).foregroundColor(.green)
                 }
                 if mirror.mismatch { Text("PCの確認コードが前回と違うため、接続を止めています").foregroundColor(.red) }
+            } header: {
+                Text("PCに解析結果を表示")
+            } footer: {
+                Text("Wi-Fiでつながらないときは自動でUSBケーブルかBluetoothに切り替えます。USBはPCに「Appleデバイス」アプリかiTunesが要ります。Bluetoothのときはこのアプリを開いたままにしてください")
             }
         }
         .onReceive(finder.$pcs) { pcs in
