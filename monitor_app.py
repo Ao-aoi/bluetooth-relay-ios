@@ -115,6 +115,9 @@ QPushButton[small="true"] {{ padding: 2px 0px; min-width: 30px; max-width: 30px;
 QPushButton[preset="true"] {{ text-align: left; padding: 7px 12px; }}
 QScrollArea {{ border: none; }}
 QScrollArea#tabs, QScrollArea#tabs > QWidget > QWidget {{ background: transparent; }}
+QScrollArea#tabs QScrollBar:horizontal {{ height: 6px; background: transparent; margin: 1px 0 0 0; }}
+QScrollArea#tabs QScrollBar::handle:horizontal {{ background: {LINE}; border-radius: 3px; min-width: 24px; }}
+QScrollArea#tabs QScrollBar::add-line, QScrollArea#tabs QScrollBar::sub-line {{ width: 0px; }}
 QToolTip {{ background: {PANEL_HI}; color: {TEXT}; border: 1px solid {LINE}; }}
 """
 
@@ -594,6 +597,7 @@ def run(args):
     MIN_PLOT_H = 120      # 心拍数・RiRのグラフ
     MIN_ECG_SMALL = 60    # 細い心電図
     MIN_ROW_H = 190       # 「全部・心電図を大きく」の1台ぶんの段
+    TAB_BAR_H = 7         # タブが入りきらないときに出す、細い横のスクロールバー
 
     # ---- ウィンドウ ----
     class Window(QtWidgets.QWidget):
@@ -666,6 +670,10 @@ def run(args):
             hb.addWidget(self.conn)
             hb.addWidget(label(f"{ip}:{port}", 12, SUB))
             hb.addWidget(chip("確認コード " + relay_tls.code(), ACCENT))
+            for i in range(hb.count()):   # 上のバーの部品は、バーの高さに引き伸ばさず縦の真ん中にそろえる
+                w = hb.itemAt(i).widget()
+                if w is not None and w is not self.tabs_scroll:
+                    hb.setAlignment(w, QtCore.Qt.AlignVCenter)
             root.addWidget(bar)
             self.body = QtWidgets.QWidget()
             root.addWidget(self.body, 1)
@@ -921,9 +929,8 @@ def run(args):
             """タブの欄の大きさを合わせる。全部入れば横幅いっぱいまで広げ、入りきらなければ細いスクロールバーを付ける。"""
             self.tabs.adjustSize()
             want = self.tabs.sizeHint()
-            self.tabs_scroll.setMinimumWidth(min(want.width(), 520))
-            bar = self.tabs_scroll.horizontalScrollBar().sizeHint().height()
-            self.tabs_scroll.setFixedHeight(want.height() + (bar if want.width() > self.tabs_scroll.width() else 0))
+            self.tabs_scroll.setMinimumWidth(min(want.width(), 180))
+            self.tabs_scroll.setFixedHeight(want.height() + (TAB_BAR_H if want.width() > self.tabs_scroll.width() else 0))
 
         def resizeEvent(self, e):
             super().resizeEvent(e)
