@@ -76,7 +76,7 @@ object Engine {
             // Bluetoothでつながった: 空の枠を出し、直近の拍と心電図をまとめて送り直す
             side.send(JSONObject().put("name", prefs.deviceLabel).put("hello", true).toString())
             ble.devices.forEach { it.analysis.mirrorOpened() }
-            for (d in ble.devices) if (sendMirror(null)) side.send(d.analysis.mirrorMessage(prefs.deviceLabel))
+            for (d in ble.devices) if (d.ready && sendMirror(null)) side.send(d.analysis.mirrorMessage(prefs.deviceLabel))
         }
         ble = BleHub(app, handler, recordFolder, prefs, { settings }, ::onPacket, changed) { prefs.savedDevices = it }
         handler.post(publisher)
@@ -133,7 +133,8 @@ object Engine {
     private fun onPacket(d: DeviceConn, kind: Int, data: ByteArray) {
         relay.send(kind, d.key, data)
         if (kind == 0x01 || kind == 0x02) {
-            if (d.analysis.receive(kind, data) && sendMirror(null)) {
+            // 製造番号を読むまではPCへ送らない(PCに仮の枠が増えないように)。読み終えたら、それまでの分もまとめて送る
+            if (d.analysis.receive(kind, data) && d.ready && sendMirror(null)) {
                 sendMirror(d.analysis.mirrorMessage(prefs.deviceLabel))
             }
         }
@@ -150,7 +151,7 @@ object Engine {
 
     private fun changeDetect(dev: DeviceConn, d: DetectSettings) {
         if (!dev.analysis.setDetect(d)) return
-        if (sendMirror(null)) sendMirror(dev.analysis.mirrorMessage(prefs.deviceLabel))
+        if (dev.ready && sendMirror(null)) sendMirror(dev.analysis.mirrorMessage(prefs.deviceLabel))
         dirty = true
     }
 

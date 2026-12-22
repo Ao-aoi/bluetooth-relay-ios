@@ -42,8 +42,16 @@ class DeviceConn(val address: String, var name: String, settings: AnalysisSettin
     /** 種類ごとに、最後に届いたパケットの長さ(短いと解析できないので画面に出す) */
     val lastLen = IntArray(4)
 
-    /** PCへ送るときの機器の識別子。製造番号が読めていればそれ、まだなら名前。 */
-    val key get() = serial.ifEmpty { name }
+    /** 機器情報(製造番号)を読み終えたか。読めなかった・機器情報の無い心電計でも true にする。 */
+    var infoDone = false
+    /** 最初に心電計のパケットが届いた時刻。読み出しの返事が来ないままでも、10秒たったら名前で送り始める。 */
+    var firstPacketAt = 0L
+    val ready get() = infoDone || (firstPacketAt > 0 && android.os.SystemClock.elapsedRealtime() - firstPacketAt > 10_000)
+    /**
+     * PCへ送るときの機器の識別子。製造番号(SNの後ろ)が読めていればそれ、読めない心電計では名前。
+     * 読み出し値そのものには電池残量なども入っていて、つなぎ直すと変わるので使わない(PCで別の枠になる)。
+     */
+    val key get() = if (serial.isEmpty()) name else shortSerial
     /** 画面に出す製造番号。読み出し値は「FW01.01 / SNMD990318 / Mode.. / Mem100 / Bat92」のような複数行なので、SNの後ろだけにする(iPhone版と同じ)。 */
     val shortSerial: String get() {
         for (line in serial.lines()) {
@@ -291,8 +299,9 @@ class BleHub(
                 d.mtuRetried = true
                 enqueue(d) { it.requestMtu(247) }
             }
-            chars.firstOrNull { it.uuid == chInfo && it.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0 }
-                ?.let { ch -> enqueue(d) { it.readCharacteristic(ch) } }   // 機器情報の読み出し
+            val info = chars.firstOrNull { it.uuid == chInfo && it.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0 }
+            if (info != null) enqueue(d) { it.readCharacteristic(info) }   // 機器情報の読み出し
+            else d.infoDone = true                                         // 機器情報の無い心電計: 名前で送る
             for (ch in chars) {
                 if (kinds[ch.uuid] == null || ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY == 0) continue
                 enqueue(d) { gg -> enableNotify(gg, ch) }                    // 通知の購読
@@ -310,6 +319,7 @@ class BleHub(
             @Suppress("DEPRECATION") val v = ch.value?.copyOf()
             onWork {
                 if (v != null) readInfo(d, ch, v)
+                if (ch.uuid == chInfo) d.infoDone = true
                 opDone(d)
             }
         }
@@ -318,6 +328,7 @@ class BleHub(
             if (Build.VERSION.SDK_INT < 33) return
             onWork {
                 readInfo(d, ch, value)
+                if (ch.uuid == chInfo) d.infoDone = true
                 opDone(d)
             }
         }
@@ -361,6 +372,7 @@ class BleHub(
         val kind = kinds[ch.uuid] ?: return
         d.counts[kind]++
         d.lastLen[kind] = v.size
+        if (d.firstPacketAt == 0L) d.firstPacketAt = android.os.SystemClock.elapsedRealtime()
         onPacket(d, kind, v)
     }
 }
