@@ -114,6 +114,7 @@ QPushButton[seg="true"][on="true"] {{ background: {ACCENT}; border-color: {ACCEN
 QPushButton[small="true"] {{ padding: 2px 0px; min-width: 30px; max-width: 30px; font-size: 15px; font-weight: 700; }}
 QPushButton[preset="true"] {{ text-align: left; padding: 7px 12px; }}
 QScrollArea {{ border: none; }}
+QScrollArea#tabs, QScrollArea#tabs > QWidget > QWidget {{ background: transparent; }}
 QToolTip {{ background: {PANEL_HI}; color: {TEXT}; border: 1px solid {LINE}; }}
 """
 
@@ -588,6 +589,12 @@ def run(args):
             for c, n in zip(self.counts, [n_pk] + [rej.count(k) for k in REJECT]):
                 c.setText(str(n))
 
+    # 1台ぶんの枠の、これより小さくすると文字やグラフが潰れる大きさ。窓に入りきらなければスクロールにする
+    MIN_CELL_H = 300      # 4台以上を、ます目に並べるときの1マスの高さ
+    MIN_PLOT_H = 120      # 心拍数・RiRのグラフ
+    MIN_ECG_SMALL = 60    # 細い心電図
+    MIN_ROW_H = 190       # 「全部・心電図を大きく」の1台ぶんの段
+
     # ---- ウィンドウ ----
     class Window(QtWidgets.QWidget):
         def __init__(self, monitor, minutes, ecg_seconds, ip, port, view=None, mode=0):
@@ -616,10 +623,29 @@ def run(args):
             title = label("心電図モニター", 17, TEXT, True)
             hb.addWidget(title)
             hb.addSpacing(16)
-            self.tabs_box = QtWidgets.QHBoxLayout()
+            # 台数が多くてタブが入りきらないときは、詰めずに横にスクロールする
+            tabs = QtWidgets.QWidget()
+            self.tabs_box = QtWidgets.QHBoxLayout(tabs)
+            self.tabs_box.setContentsMargins(0, 0, 0, 0)
             self.tabs_box.setSpacing(6)
-            hb.addLayout(self.tabs_box)
-            hb.addStretch(1)
+            self.tabs_box.addStretch(1)
+            self.tabs_scroll = QtWidgets.QScrollArea()
+            self.tabs_scroll.setWidget(tabs)
+            self.tabs_scroll.setWidgetResizable(True)
+            self.tabs_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+            self.tabs_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+            self.tabs_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+            self.tabs_scroll.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+            self.tabs_scroll.setObjectName("tabs")
+            self.tabs = tabs
+            hb.addWidget(self.tabs_scroll, 1)
+            # 切断した心電計の枠をまとめて消す(切断した枠があるときだけ出す)
+            self.clear_btn = QtWidgets.QPushButton("")
+            self.clear_btn.setToolTip("データが届かなくなった心電計の枠を消します。つなぎ直すと、また出てきます")
+            self.clear_btn.setCursor(QtCore.Qt.PointingHandCursor)
+            self.clear_btn.clicked.connect(self.clear_disconnected)
+            self.clear_btn.hide()
+            hb.addWidget(self.clear_btn)
             # 表示の切り替え(V キーでも切り替わる。次に開いたときも同じ表示で始まる)
             self.view_btns = {}
             for key, text in (("ecg", "心電図を大きく"), ("vitals", "心拍数・RiRを大きく")):
@@ -707,13 +733,13 @@ def run(args):
         def rebuild(self):
             n = len(self.units)
             if self.content is not None:
-                self.body_layout.removeWidget(self.content)
-                self.content.hide()          # 消えるのは次のイベント処理なので、それまで前の画面が残って見えないようにする
-                self.content.deleteLater()
+                self.body_layout.removeWidget(self.scroll)
+                self.scroll.hide()           # 消えるのは次のイベント処理なので、それまで前の画面が残って見えないようにする
+                self.scroll.deleteLater()
             self.body_layout.removeWidget(self.panel)
             self.panel.hide()
             # タブ
-            while self.tabs_box.count():
+            while self.tabs_box.count() > 1:     # 最後の伸び縮み(stretch)は残す
                 w = self.tabs_box.takeAt(0).widget()
                 if w:
                     w.hide()
@@ -732,9 +758,16 @@ def run(args):
                             b.setStyleSheet(f"QPushButton {{ color: {c}; border-color: {rgba(c, 0.55)}; }}")
                     b.setCursor(QtCore.Qt.PointingHandCursor)
                     b.clicked.connect(lambda _=False, m=m: self.set_mode(m))
-                    self.tabs_box.addWidget(b)
+                    self.tabs_box.insertWidget(self.tabs_box.count() - 1, b)
+            # 台数が多くて文字やグラフが潰れそうなときは、詰め込まずに縦にスクロールする
+            self.fit_tabs()
             self.content = QtWidgets.QWidget()
-            self.body_layout.insertWidget(0, self.content, 1)
+            self.scroll = QtWidgets.QScrollArea()
+            self.scroll.setWidget(self.content)
+            self.scroll.setWidgetResizable(True)
+            self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+            self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+            self.body_layout.insertWidget(0, self.scroll, 1)
             self.widgets = []
             if n == 0:
                 v = QtWidgets.QVBoxLayout(self.content)
@@ -785,6 +818,7 @@ def run(args):
                     cg.setRowStretch(1, 3)
                     cg.setRowStretch(2, 1)
                     cg.setColumnStretch(1, 1)
+                    cell.setMinimumHeight(max(MIN_CELL_H, u.card.minimumSizeHint().height() + MIN_ECG_SMALL))
                     g.addWidget(cell, k // cols, k % cols)
                     self.widgets.append(u)
                 g.setHorizontalSpacing(16)
@@ -801,6 +835,9 @@ def run(args):
                     g.addWidget(u.hr_plot, 2 * k, 1)
                     g.addWidget(u.rir_plot, 2 * k, 2)
                     g.addWidget(u.ecg, 2 * k + 1, 1, 1, 2)
+                    u.hr_plot.setMinimumHeight(MIN_PLOT_H)
+                    u.rir_plot.setMinimumHeight(MIN_PLOT_H)
+                    u.ecg.setMinimumHeight(MIN_ECG_SMALL)
                     g.setRowStretch(2 * k, 4)
                     g.setRowStretch(2 * k + 1, 1)
                     self.widgets.append(u)
@@ -830,6 +867,9 @@ def run(args):
                     g.addWidget(u.ecg, 2 * k, 1, 2, 1)
                     g.addWidget(u.hr_plot, 2 * k, 2)
                     g.addWidget(u.rir_plot, 2 * k + 1, 2)
+                    u.ecg.setMinimumHeight(MIN_ROW_H)
+                    u.hr_plot.setMinimumHeight(MIN_ROW_H // 2 - 5)
+                    u.rir_plot.setMinimumHeight(MIN_ROW_H // 2 - 5)
                     self.widgets.append(u)
                 g.setColumnStretch(1, 5)
                 g.setColumnStretch(2, 2)
@@ -869,10 +909,32 @@ def run(args):
                 self.update_wait()
             else:
                 self.conn.setText(f"受信中 {live}/{len(real)}台" + via)
+            gone = sum(1 for u in real if not u["connected"])
+            self.clear_btn.setVisible(gone > 0)
+            self.clear_btn.setText(f"切断した{gone}台の枠を消す")
             for w in self.widgets:
                 w.update_info(self.units[w.i])
             if self.mode:
                 self.panel.refresh()
+
+        def fit_tabs(self):
+            """タブの欄の大きさを合わせる。全部入れば横幅いっぱいまで広げ、入りきらなければ細いスクロールバーを付ける。"""
+            self.tabs.adjustSize()
+            want = self.tabs.sizeHint()
+            self.tabs_scroll.setMinimumWidth(min(want.width(), 520))
+            bar = self.tabs_scroll.horizontalScrollBar().sizeHint().height()
+            self.tabs_scroll.setFixedHeight(want.height() + (bar if want.width() > self.tabs_scroll.width() else 0))
+
+        def resizeEvent(self, e):
+            super().resizeEvent(e)
+            if hasattr(self, "tabs"):
+                QtCore.QTimer.singleShot(0, self.fit_tabs)
+
+        def clear_disconnected(self):
+            self.monitor.clear_disconnected()
+            self.mode = 0
+            self.layout_key = None
+            self.full()
 
         def update_wait(self):
             """待機中の画面の、iPhoneとのつながりの説明を書き直す。"""

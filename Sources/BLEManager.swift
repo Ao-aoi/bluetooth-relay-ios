@@ -22,11 +22,12 @@ final class Device: NSObject, ObservableObject, Identifiable {
         self.tag = tag
         self.analysis = AnalysisModel(tag: tag, mirror: mirror)
         super.init()
-        analysis.deviceID = name
+        // 識別子(deviceID)は製造番号を読んでから決める。それまではPCへ解析結果を送らない(仮の枠が増えないように)
     }
 
-    /// PCへ送るときの機器の識別子。製造番号が読めていればそれ、まだなら名前。
-    var key: String { serial.isEmpty ? name : serial }
+    /// PCへ送るときの機器の識別子。製造番号(SNの後ろ)が読めていればそれ、読めない心電計では名前。
+    /// 読み出し値そのものには電池残量なども入っていて、つなぎ直すと変わるので使わない。
+    var key: String { serial.isEmpty ? name : shortSerial }
 
     /// 画面に出す製造番号。読み出し値は「FW01.01 / SNMD990318 / Mode.. / Mem100 / Bat92」のような複数行なので、SNの後ろだけにする。
     var shortSerial: String {
@@ -227,20 +228,34 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         for s in p.services ?? [] { p.discoverCharacteristics(Array(kinds.keys) + [chInfo], for: s) }
+        // 製造番号が読めないまま10秒たったら、名前で送り始める(機器情報の無い心電計でもPCに出るように)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let d = self?.device(p), d.analysis.deviceID.isEmpty else { return }
+            d.analysis.deviceID = d.key
+        }
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
         for ch in s.characteristics ?? [] where kinds[ch.uuid] != nil && ch.properties.contains(.notify) {
             p.setNotifyValue(true, for: ch)   // 通知の購読のみ(書き込みなし)
         }
-        for ch in s.characteristics ?? [] where ch.uuid == chInfo && ch.properties.contains(.read) {
+        let info = (s.characteristics ?? []).filter { $0.uuid == chInfo && $0.properties.contains(.read) }
+        for ch in info {
             p.readValue(for: ch)              // 機器情報の読み出し(書き込みなし)
+        }
+        if info.isEmpty, s.uuid == svcInfo, let d = device(p), d.analysis.deviceID.isEmpty {
+            d.analysis.deviceID = d.key       // 機器情報が読めない心電計: 名前で送り始める
         }
         device(p)?.status = "受信中"
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
-        guard let d = device(p), let data = ch.value else { return }
+        guard let d = device(p) else { return }
+        if ch.uuid == chInfo, ch.value == nil || error != nil {
+            if d.analysis.deviceID.isEmpty { d.analysis.deviceID = d.key }   // 読み出しに失敗: 名前で送り始める
+            return
+        }
+        guard let data = ch.value else { return }
         if ch.uuid == chInfo {
             // 形式: "FW01.01/製造番号/モード/メモリ/電池"
             let text = String(decoding: data, as: UTF8.self)

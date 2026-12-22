@@ -161,7 +161,7 @@ final class AnalysisModel: ObservableObject {
     /// 心電図も、前回送った後に届いた分(記録値そのまま、250Hz)を "wave" に付ける。
     /// "waveStart" は wave の先頭の通し番号、"peaks" は直近3秒のR波の通し番号。
     private func sendMirror() {
-        guard let mirror, mirror.canSend, tag != nil else { return }
+        guard let mirror, mirror.canSend, tag != nil, !deviceID.isEmpty else { return }   // 製造番号を読むまでは送らない
         let new = points[min(mirrored, points.count)...]
         let beats: [[Any]] = new.map { [$0.t, $0.hr, $0.rir.map { $0 as Any } ?? NSNull()] }
         let e = session.ecg

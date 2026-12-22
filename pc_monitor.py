@@ -81,6 +81,7 @@ class Phone:
         self.last = {}           # 最後に受け取ったメッセージ(beats を除く)
         self.connected = True
         self.received = time.time()
+        self.device = ""         # いちばん新しい心電計の識別子そのまま(PCからの指示はこれで送る)
         self.fs = 250
         self.wave = collections.deque(maxlen=int(WAVE_KEEP * self.fs))
         self.wave_end = None     # wave の最後のサンプルの次の通し番号(まだ届いていなければ None)
@@ -139,6 +140,16 @@ class Phone:
         self.received = time.time()
 
 
+STALE_SEC = 10   # この秒数データが届かなければ、スマホとの接続が残っていても「切断」として出す
+HOLD_SEC = 15    # 製造番号が読める前の仮の枠(kokologECGなど)は、この秒数データが来なければ消す
+
+
+def is_placeholder(device):
+    """製造番号が読める前の、仮の識別子か。スマホは製造番号を読むまで心電計の名前(kokologECG)を送ってくる。"""
+    d = device.strip()
+    return not d or ("SN" not in d and d.lower().startswith("kokolog"))
+
+
 class Monitor:
     """受信した内容を (iPhone名, 心電計) ごとに持つ。受信は別スレッド、描画はメインスレッド。"""
 
@@ -188,7 +199,7 @@ class Monitor:
     def empty_items(self):
         """空の枠に出すiPhone(接続, 名前)。同じiPhoneが2つの経路でつながっていても1つにし、
         心電計のデータが届いているiPhoneは出さない。呼ぶ側で lock を取っておく。"""
-        names = {k[0] for k, p in self.phones.items() if p.connected}
+        names = {k[0] for k, p in self.phones.items() if self.alive(p)}
         out, seen = [], set()
         for link, name in self.empty.items():
             if name in names or name in seen:
@@ -246,7 +257,7 @@ class Monitor:
             key = keys[i]
             p = self.phones[key]
             conn = self.conns.get(key)
-            if conn is None or not p.connected or not key[1]:
+            if conn is None or not self.alive(p) or not key[1]:
                 return False
             cur = p.sent_detect if (p.sent_detect is not None and time.time() - p.sent_time < 3) else p.last.get("detect")
             if isinstance(cur, dict):
@@ -256,7 +267,7 @@ class Monitor:
                     p.sent_detect = {**cur, **change, "default": False}
                 p.sent_time = time.time()
         ws, loop = conn
-        text = json.dumps({"cmd": "detect", "device": key[1], "detect": change})
+        text = json.dumps({"cmd": "detect", "device": p.device or key[1], "detect": change})
         aio.run_coroutine_threadsafe(ws.send(text), loop)
         return True
 
@@ -264,7 +275,8 @@ class Monitor:
         msg = json.loads(text)
         name = str(msg.get("name") or "スマホ")
         device = str(msg.get("device") or "")
-        key = (name, device)
+        # 識別子には電池残量なども入っていて、つなぎ直すと変わる。製造番号だけで1台とみなし、同じ枠に戻す
+        key = (name, device if is_placeholder(device) else serial_of(device))
         with self.lock:
             if msg.get("hello"):   # つながった知らせ(名前だけ)。心電計のデータが届くまで空の枠を出す
                 if link is not None and link in self.empty:
@@ -281,10 +293,48 @@ class Monitor:
                 self.seen[key] = (sid, seq)
             p = self.phones.get(key)
             if p is None:
-                p = self.phones[key] = Phone(f"{name} / {device}" if device else name)
+                p = self.phones[key] = Phone(name)
+            p.name = f"{name} / {device}" if device else name
+            p.device = device
             p.connected = True
             p.update(msg)
+            if not is_placeholder(device):
+                self._prune(name)
         return key
+
+    def _prune(self, name=None):
+        """製造番号が読める前の仮の枠を片付ける。同じスマホから製造番号つきで届き始めたら、少し待って消す。
+        どのスマホでも、しばらく届かない仮の枠は消す。呼ぶ側で lock を取っておく。"""
+        now = time.time()
+        for k, p in list(self.phones.items()):
+            if not is_placeholder(k[1]):
+                continue
+            idle = now - p.received
+            if idle > HOLD_SEC or (k[0] == name and idle > 3):
+                self._drop(k)
+
+    def _drop(self, k):
+        self.phones.pop(k, None)
+        self.conns.pop(k, None)
+        self.seen.pop(k, None)
+
+    def alive(self, p, now=None):
+        """その心電計のデータが今も届いているか。スマホとの接続が残っていても、しばらく届かなければ切断とみなす。"""
+        return p.connected and (now or time.time()) - p.received < STALE_SEC
+
+    def clear_disconnected(self):
+        """切断した心電計の枠をまとめて消す。消した数を返す。"""
+        with self.lock:
+            now = time.time()
+            gone = [k for k, p in self.phones.items() if not self.alive(p, now)]
+            for k in gone:
+                self._drop(k)
+            return len(gone)
+
+    def disconnected_count(self):
+        with self.lock:
+            now = time.time()
+            return sum(1 for p in self.phones.values() if not self.alive(p, now))
 
     def on_close(self, keys, link=None):
         """接続が切れた。その心電計が、もう別の経路(いまの送り先)に移っていれば、つながったままにする。"""
@@ -298,7 +348,9 @@ class Monitor:
 
     def snapshot(self):
         with self.lock:
-            out = [(p.name, list(p.beats), dict(p.last), p.connected) for p in self.phones.values()]
+            self._prune()
+            now = time.time()
+            out = [(p.name, list(p.beats), dict(p.last), self.alive(p, now)) for p in self.phones.values()]
             # 心電計のデータがまだ無いiPhoneは空の枠(古い画面でも同じ)
             out += [(name, [], {"empty": True}, True) for _, name in self.empty_items()]
             return out
@@ -306,10 +358,12 @@ class Monitor:
     def units(self):
         """新しい画面(monitor_app.py)用に、1台ぶんの内容をまとめて写す。"""
         with self.lock:
+            self._prune()
+            now = time.time()
             out = []
             for (name, device), p in self.phones.items():
-                out.append(dict(key=(name, device), name=name, device=device, beats=list(p.beats), last=dict(p.last),
-                                connected=p.connected, wave=list(p.wave), wave_end=p.wave_end, wave_time=p.wave_time,
+                out.append(dict(key=(name, device), name=name, device=p.device or device, beats=list(p.beats), last=dict(p.last),
+                                connected=self.alive(p, now), wave=list(p.wave), wave_end=p.wave_end, wave_time=p.wave_time,
                                 fs=p.fs, peaks=list(p.peaks), rejected=dict(p.rejected)))
             # 心電計のデータがまだ無いiPhoneは、製造番号も信号も空の枠にする(後ろに足すので、上の番号はずれない)
             for link, name in self.empty_items():
@@ -320,7 +374,8 @@ class Monitor:
     def waves(self):
         """心電図を描くのに要る分だけを写す。[(心電図, 最後の通し番号, 届いた時刻, fs, R波, つながっているか)]"""
         with self.lock:
-            return [(list(p.wave), p.wave_end, p.wave_time, p.fs, list(p.peaks), p.connected)
+            now = time.time()
+            return [(list(p.wave), p.wave_end, p.wave_time, p.fs, list(p.peaks), self.alive(p, now))
                     for p in self.phones.values()] + [([], None, 0.0, 130, [], True) for _ in self.empty_items()]
 
 
